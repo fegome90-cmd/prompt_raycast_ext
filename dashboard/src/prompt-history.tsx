@@ -2,6 +2,7 @@ import { Action, ActionPanel, List } from "@raycast/api";
 import { getPromptHistory, formatTimestamp, clearHistory } from "./core/promptStorage";
 import { Typography } from "./core/design/typography";
 import { ToastHelper } from "./core/design/toast";
+import { PromptHistoryDetail } from "./prompt-history-detail";
 import type { PromptEntry } from "./core/promptStorage";
 import React from "react";
 
@@ -116,13 +117,10 @@ function PromptHistoryList({
                   shortcut={{ modifiers: ["cmd"], key: "c" }}
                 />
 
-                <Action
+                <Action.Push
                   title="View Details"
                   shortcut={{ modifiers: ["cmd", "shift"], key: "v" }}
-                  onAction={async () => {
-                    // TODO: implement detail view navigation
-                    await ToastHelper.success("Prompt copied with metadata", "Paste to view full details");
-                  }}
+                  target={<PromptHistoryDetail entry={entry} />}
                 />
               </ActionPanel.Section>
             </ActionPanel>
