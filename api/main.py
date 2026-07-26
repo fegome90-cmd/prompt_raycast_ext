@@ -13,18 +13,17 @@ from enum import Enum
 import dspy
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.middleware.base import BaseHTTPMiddleware
 from fastapi.staticfiles import StaticFiles
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
-
-from api.rate_limiter import limiter
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from api.exception_utils import create_exception_handlers
 from api.metrics_api import router as metrics_router
 from api.middleware import RequestIDMiddleware
 from api.prompt_history_api import router as history_router
 from api.prompt_improver_api import router as prompt_improver_router
+from api.rate_limiter import limiter
 from hemdov.infrastructure.adapters.litellm_dspy_adapter_prompt import (
     create_anthropic_adapter,
     create_deepseek_adapter,
