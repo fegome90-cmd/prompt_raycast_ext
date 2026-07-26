@@ -14,6 +14,42 @@
 
 ---
 
+## Phase 0: Prerequisites
+
+### Task 0: Create Test Fixtures (REQUIRED before Tasks 9-10, 22-24, 28-30)
+
+> **Correction (from consolidated review)**: Tasks 9-10, 22-24, and 28-30 all reference catalog fixtures that do not exist in the repo yet. Create them before starting Phase 3.
+
+**Files:**
+- Create: `tests/fixtures/valid_catalog.json`
+- Create: `tests/fixtures/corrupted_catalog.json`
+
+**Step 1: Create the fixtures directory and files**
+
+```bash
+mkdir -p tests/fixtures
+```
+
+`tests/fixtures/valid_catalog.json` — a small but well-formed `ComponentCatalog` (valid JSON, all required fields, enough examples for KNN similarity to return results).
+
+`tests/fixtures/corrupted_catalog.json` — a catalog where >10% of examples fail validation (missing required fields, malformed entries) so the corruption-threshold test in Task 10 can fire.
+
+**Step 2: Verify**
+
+```bash
+ls -la tests/fixtures/
+# Should show: valid_catalog.json, corrupted_catalog.json
+```
+
+**Step 3: Commit**
+
+```bash
+git add tests/fixtures/valid_catalog.json tests/fixtures/corrupted_catalog.json
+git commit -m "test(fixtures): add valid and corrupted catalog fixtures for KNN tests"
+```
+
+---
+
 ## Phase 1: Dashboard/TypeScript - Conversation Module
 
 ### Task 1: Fix IntentType Enum Mismatch (CRITICAL)
@@ -197,6 +233,42 @@ git commit -m "fix(sessionmanager): log errors in cleanupOldSessions instead of 
 ---
 
 ### Task 3: Fix Race Condition in SessionCache (CRITICAL)
+
+> **Correction (from consolidated review)**: The `Promise.resolve()` "mutex" prescribed in Step 3 below is **not a real mutex** — it serializes promise chains but does not guarantee mutual exclusion under concurrent `set()` calls (the `await this.lock` between callers can interleave). Replace the Step 3 implementation with the `async-mutex` package and `Mutex.runExclusive(...)`. Install first:
+>
+> ```bash
+> cd dashboard && npm install --save async-mutex
+> ```
+>
+> Corrected `SessionCache`:
+>
+> ```typescript
+> import { Mutex } from 'async-mutex';
+>
+> class SessionCache {
+>   private cache = new Map<string, ChatSession>();
+>   private maxSize = 10;
+>   private mutex = new Mutex();
+>
+>   async set(session: ChatSession): Promise<void> {
+>     return await this.mutex.runExclusive(() => {
+>       if (this.cache.size >= this.maxSize) {
+>         const oldestKey = this.cache.keys().next().value;
+>         this.cache.delete(oldestKey);
+>       }
+>       this.cache.set(session.id, session);
+>     });
+>   }
+>
+>   async get(id: string): Promise<ChatSession | undefined> {
+>     return await this.mutex.runExclusive(() => {
+>       return this.cache.get(id);
+>     });
+>   }
+> }
+> ```
+>
+> **Alternative:** If profiling shows no actual contention (Node.js is single-threaded and the `Map` ops are synchronous), skip the mutex entirely and add a comment explaining why rather than shipping a fake mutex.
 
 **Files:**
 - Modify: `dashboard/src/core/conversation/SessionManager.ts:11-34`
@@ -1487,6 +1559,39 @@ git commit -m "test(knn): add exception behavior tests for malformed catalog"
 
 ### Task 31-32: TypedDict Tests (IMPORTANT - Rating 6/10)
 
+> **Correction (from consolidated review)**: Python `TypedDict` is a **static type-checking only** construct — it does **not** validate at runtime. The tests in Step 1 below that do `with pytest.raises(KeyError):` against a TypedDict annotation **will fail** (the assignment succeeds at runtime; the missing-key violation is only visible to `mypy`/`pyright`). Use one of these替代 approaches instead:
+>
+> **Option A — explicit `validate_metadata()` helper** (no model change):
+>
+> ```python
+> def validate_metadata(data: dict) -> list[str]:
+>     """Return list of missing required fields."""
+>     required = ["strategy", "intent", "rar_used", "complexity", "mode"]
+>     return [field for field in required if field not in data]
+>
+>
+> def test_strategy_metadata_validation():
+>     from hemdov.domain.dto.nlac_models import StrategyMetadata
+>
+>     # Missing "strategy" and "rar_used"
+>     metadata1 = {"intent": "debug", "complexity": "simple", "mode": "nlac"}
+>     missing1 = validate_metadata(metadata1)
+>     assert "strategy" in missing1
+>     assert "rar_used" in missing1
+>
+>     # All required fields present
+>     metadata2: StrategyMetadata = {
+>         "strategy": "nlac",
+>         "intent": "debug",
+>         "rar_used": False,
+>         "complexity": "simple",
+>         "mode": "nlac",
+>     }
+>     assert validate_metadata(metadata2) == []
+> ```
+>
+> **Option B — migrate `StrategyMetadata` from `TypedDict` to `pydantic.BaseModel`**, which does validate at runtime and lets the `KeyError`/`ValidationError` assertions stand (use `pydantic.ValidationError` instead of `KeyError`).
+
 **Files:**
 - Extend: `tests/test_nlac_models.py`
 
@@ -1597,30 +1702,62 @@ git commit -m "refactor(vectorizer): extract duplicate FixedVocabularyVectorizer
 
 ### Task 41-43: Cross-Service Integration Tests
 
+> **Correction (from consolidated review)**: The `pass` stubs below are silently-skipped non-tests — they report PASS in green but assert nothing, which is worse than failing. Replace each `pass` with an explicit skip marker so the gap is visible in pytest output:
+>
+> ```python
+> @pytest.mark.integration
+> def test_knn_nlac_integration():
+>     """TODO: Real KNN + NLaCBuilder integration (not mocked).
+>
+>     Requirements:
+>     - Real KNNProvider with valid catalog (use tests/fixtures/valid_catalog.json from Task 0)
+>     - NLaCBuilder using real KNN (not mocked)
+>     - Verify fewshot examples are retrieved and used
+>     """
+>     pytest.skip("Integration test - requires full backend setup")
+> ```
+>
+> Apply the same pattern to `test_reflexion_opro_routing` and `test_cache_sqlite_integration`. Track the deferred work separately so it doesn't get lost.
+
 **Files:**
 - Create: `tests/test_service_integration.py` (extend existing)
 
 **Step 1: Write the tests**
 
 ```python
+@pytest.mark.integration
 def test_knn_nlac_integration():
-    """Real KNN + NLaCBuilder integration (not mocked)."""
-    pass
+    """Real KNN + NLaCBuilder integration (not mocked).
 
+    TODO: Implement - skipped pending backend setup.
+    Requires tests/fixtures/valid_catalog.json from Task 0.
+    """
+    pytest.skip("Integration test - requires full backend setup")
+
+
+@pytest.mark.integration
 def test_reflexion_opro_routing():
-    """Verify Reflexion → OPRO routing logic."""
-    pass
+    """Verify Reflexion → OPRO routing logic.
 
+    TODO: Implement - skipped pending backend setup.
+    """
+    pytest.skip("Integration test - requires full backend setup")
+
+
+@pytest.mark.integration
 def test_cache_sqlite_integration():
-    """Cache + SQLite repository integration."""
-    pass
+    """Cache + SQLite repository integration.
+
+    TODO: Implement - skipped pending backend setup.
+    """
+    pytest.skip("Integration test - requires full backend setup")
 ```
 
-**Step 2-5:** Complete TDD cycle for each
+**Step 2-5:** When implementing for real, remove `pytest.skip` and follow the standard TDD cycle.
 
 ```bash
 git add tests/test_service_integration.py
-git commit -m "test(integration): add cross-service integration tests"
+git commit -m "test(integration): scaffold cross-service tests with pytest.skip"
 ```
 
 ---
