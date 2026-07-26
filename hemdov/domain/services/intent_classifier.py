@@ -212,54 +212,6 @@ class IntentClassifier:
 
         return (has_frustration or has_negative) and has_error
 
-    def _analyze_sentiment(self, text: str) -> str:
-        """
-        Analyze sentiment of user input.
-
-        Simple rule-based sentiment analysis.
-        In production, this could use an LLM or sentiment model.
-
-        Returns:
-            "positive", "neutral", or "negative"
-        """
-        negative_words = {
-            "error",
-            "fail",
-            "broken",
-            "wrong",
-            "bad",
-            "frustrating",
-            "fallo",
-            "roto",
-            "mal",
-            "frustrante",
-        }
-
-        positive_words = {
-            "good",
-            "great",
-            "perfect",
-            "excellent",
-            "thanks",
-            "bien",
-            "genial",
-            "perfecto",
-            "excelente",
-            "gracias",
-        }
-
-        text_lower = text.lower()
-
-        negative_count = sum(1 for word in negative_words if word in text_lower)
-        positive_count = sum(1 for word in positive_words if word in text_lower)
-
-        if negative_count > positive_count:
-            return "negative"
-        elif positive_count > negative_count:
-            return "positive"
-        else:
-            return "neutral"
-
     def get_intent_type(self, intent_string: str) -> IntentType:
         """
         Convert intent string to IntentType enum.
