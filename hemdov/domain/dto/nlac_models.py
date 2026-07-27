@@ -41,29 +41,26 @@ class StrategyMetadata(TypedDict):
     """
     Type-safe dictionary for strategy metadata.
 
-    Expected keys:
-        strategy: str - Selected strategy name (simple_debug, moderate_debug, etc.)
-        intent: str - Intent classification (debug, refactor, generate, explain)
-        complexity: str - Complexity level (simple, moderate, complex)
-        knn_enabled: bool - Whether KNN few-shot was used
-        fewshot_count: int - Number of few-shot examples injected
-        rar_used: bool - Whether RaR (Rephrase and Respond) was used
-        role: str - Role assigned to the AI
-        directive: NotRequired[str] - Primary directive/instruction (optional)
-        framework: NotRequired[str] - Framework or methodology used (optional)
-        guardrails: NotRequired[list[str]] - Guardrails/constraints (optional)
+    All fields are required unless explicitly marked NotRequired.
+    The builder MUST populate all required fields before returning.
     """
 
     strategy: str
     intent: str
     complexity: str
+    role: str
+    directive: str
+    framework: str
+    guardrails: list[str]
+    domain: str
+    domain_confidence: float
+    role_source: str  # "registry" | "domain-default" | "global-fallback"
+    techniques: list[str]  # e.g. ["role-injection", "knn-few-shot"]
+    rar_used: bool
     knn_enabled: bool
     fewshot_count: int
-    rar_used: bool
-    role: str
-    directive: NotRequired[str]
-    framework: NotRequired[str]
-    guardrails: NotRequired[list[str]]
+    knn_failed: bool
+    knn_error: NotRequired[str | None]
 
 
 class PromptConstraints(TypedDict):

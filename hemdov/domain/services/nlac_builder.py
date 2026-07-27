@@ -2,7 +2,9 @@
 NLaC Builder - Compiles structured PromptObjects.
 
 The "Compiler" for NLaC - builds structured prompts using:
-- Role Injection (MultiAIGCD)
+- Domain Classification (deterministic, keyword-based)
+- Role Injection (domain-aware via RoleRegistry)
+- Directive Generation (deterministic from intent+idea+domain)
 - RaR (Rephrase and Respond) for complex inputs
 - Context Injection for SQL schemas
 - Strategy selection based on complexity + intent
@@ -18,6 +20,8 @@ from hemdov.domain.dto.nlac_models import (
     PromptObject,
 )
 from hemdov.domain.services.complexity_analyzer import ComplexityAnalyzer, ComplexityLevel
+from hemdov.domain.services.directive_generator import DirectiveGenerator
+from hemdov.domain.services.domain_classifier import DomainClassifier
 from hemdov.domain.services.intent_classifier import IntentClassifier
 from hemdov.domain.services.knn_provider import (
     FewShotExample,
@@ -25,8 +29,16 @@ from hemdov.domain.services.knn_provider import (
     KNNProviderError,
     handle_knn_failure,
 )
+from hemdov.domain.services.role_registry import RoleRegistry
 
 logger = logging.getLogger(__name__)
+
+# Default guardrails applied when not specified
+_DEFAULT_GUARDRAILS = [
+    "Provide concrete, actionable steps.",
+    "State assumptions and constraints explicitly.",
+    "Define clear success criteria.",
+]
 
 
 class NLaCBuilder:
@@ -48,6 +60,9 @@ class NLaCBuilder:
         """
         self.complexity_analyzer = ComplexityAnalyzer()
         self.intent_classifier = IntentClassifier()
+        self.domain_classifier = DomainClassifier()
+        self.role_registry = RoleRegistry()
+        self.directive_generator = DirectiveGenerator()
         self.knn_provider = knn_provider
 
     def build(self, request: NLaCRequest) -> PromptObject:
@@ -57,11 +72,14 @@ class NLaCBuilder:
         Pipeline:
         1. Classify intent
         2. Analyze complexity
-        3. Select strategy
-        4. Inject role
-        5. Fetch KNN examples (if KNNProvider available)
-        6. Build template (with RaR if complex, with few-shot examples)
-        7. Compile metadata
+        3. Classify domain from idea + context
+        4. Select strategy
+        5. Select role from domain + intent + complexity
+        6. Generate directive from intent + idea + domain
+        7. Determine techniques
+        8. Fetch KNN examples (if KNNProvider available)
+        9. Build template (with RaR if complex, with few-shot examples)
+        10. Compile complete metadata
 
         Args:
             request: NLaCRequest with idea, context, inputs
@@ -80,18 +98,38 @@ class NLaCBuilder:
         # Step 2: Analyze complexity
         complexity = self.complexity_analyzer.analyze(request.idea, request.context)
 
-        # Step 3: Select strategy
+        # Step 3: Classify domain from idea + context
+        domain_classification = self.domain_classifier.classify(request.idea, request.context)
+
+        # Step 4: Select strategy
         strategy = self._select_strategy(complexity, intent_str)
 
-        # Step 4: Inject role
-        role = self._inject_role(intent_str, complexity)
+        # Step 5: Select role from domain + intent + complexity
+        role_selection = self.role_registry.select(
+            domain=domain_classification.domain,
+            intent=intent_str,
+            complexity=complexity.value,
+        )
 
-        # Step 5: Fetch KNN examples
+        # Step 6: Generate directive
+        directive = self.directive_generator.generate(
+            intent=intent_str,
+            idea=request.idea,
+            domain=domain_classification.domain,
+        )
+
+        # Step 7: Determine techniques used
+        techniques: list[str] = ["role-injection"]
+        if complexity == ComplexityLevel.COMPLEX:
+            techniques.append("rephrase-and-respond")
+
+        # Step 8: Fetch KNN examples
         knn_failed = False
         knn_error = None
         fewshot_examples: list[FewShotExample] = []
 
         if self.knn_provider:
+            techniques.append("knn-few-shot")
             # Determine k based on complexity (k=3 for simple/moderate, k=5 for complex)
             k = 5 if complexity == ComplexityLevel.COMPLEX else 3
 
@@ -121,26 +159,33 @@ class NLaCBuilder:
                 )
                 raise
 
-        # Step 6: Build template
+        # Step 9: Build template
         if complexity == ComplexityLevel.COMPLEX:
-            template = self._build_rar_template(request, role, fewshot_examples)
+            template = self._build_rar_template(request, role_selection.role, fewshot_examples)
         else:
-            template = self._build_simple_template(request, role, fewshot_examples)
+            template = self._build_simple_template(request, role_selection.role, fewshot_examples)
 
-        # Step 7: Build strategy metadata
+        # Step 10: Build complete strategy metadata
         strategy_meta = {
             "strategy": strategy,
             "complexity": complexity.value,
             "intent": intent_str,
-            "role": role,
+            "role": role_selection.role,
+            "directive": directive,
+            "framework": "general",
+            "guardrails": _DEFAULT_GUARDRAILS,
+            "domain": domain_classification.domain,
+            "domain_confidence": domain_classification.confidence,
+            "role_source": role_selection.source,
+            "techniques": techniques,
             "rar_used": complexity == ComplexityLevel.COMPLEX,
-            "fewshot_count": len(fewshot_examples),  # Track KNN examples
+            "fewshot_count": len(fewshot_examples),
             "knn_enabled": self.knn_provider is not None,
-            "knn_failed": knn_failed,  # Expose KNN failure to user
-            "knn_error": knn_error,  # Expose error details for debugging
+            "knn_failed": knn_failed,
+            "knn_error": knn_error,
         }
 
-        # Step 8: Build constraints
+        # Step 11: Build constraints
         constraints = self._build_constraints(request, complexity)
 
         return PromptObject(
@@ -181,41 +226,6 @@ class NLaCBuilder:
         # Generate/Default
         else:
             return complexity.value  # "simple", "moderate", "complex"
-
-    def _inject_role(self, intent: str, complexity: ComplexityLevel) -> str:
-        """
-        Inject expert role (activates latent subspaces).
-
-        Role selection based on intent + complexity hierarchy.
-        """
-        # Debug roles ( escalate with complexity)
-        if intent.startswith("debug"):
-            if complexity == ComplexityLevel.SIMPLE:
-                return "Code Debugger"
-            elif complexity == ComplexityLevel.MODERATE:
-                return "Senior Debugging Specialist"
-            else:
-                return "Expert Systems Diagnostics Engineer"
-
-        # Refactor roles
-        elif intent.startswith("refactor"):
-            if complexity == ComplexityLevel.SIMPLE:
-                return "Code Reviewer"
-            else:
-                return "Software Architect"
-
-        # Explain roles
-        elif intent == "explain":
-            return "Technical Educator"
-
-        # Generate roles ( escalate with complexity)
-        else:
-            if complexity == ComplexityLevel.SIMPLE:
-                return "Developer"
-            elif complexity == ComplexityLevel.MODERATE:
-                return "Senior Developer"
-            else:
-                return "Software Engineer"
 
     def _build_simple_template(
         self, request: NLaCRequest, role: str, fewshot_examples: list[FewShotExample] | None = None

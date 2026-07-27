@@ -205,25 +205,32 @@ class NLaCStrategy(PromptImproverStrategy):
         """
         Convert PromptObject to dspy.Prediction for compatibility.
 
+        Strict mapper: all fields come from strategy_meta (populated by NLaCBuilder).
+        No fallback defaults for role, directive, or framework — these are always
+        populated by the builder's domain-aware pipeline.
+
         Args:
             prompt_obj: PromptObject to convert
 
         Returns:
-            dspy.Prediction with standard fields
+            dspy.Prediction with standard fields from strategy_meta
+
+        Raises:
+            KeyError: If required strategy_meta fields are missing (code bug)
         """
-        guardrails = prompt_obj.strategy_meta.get("guardrails")
-        if not guardrails:
-            guardrails = [
-                "Provide concrete, actionable steps.",
-                "State assumptions and constraints explicitly.",
-                "Define clear success criteria.",
-            ]
+        meta = prompt_obj.strategy_meta
+
+        # Strict extraction — KeyError means NLaCBuilder didn't populate (code bug)
+        role = meta["role"]
+        directive = meta["directive"]
+        framework = meta["framework"]
+        guardrails = meta["guardrails"]
 
         return dspy.Prediction(
             improved_prompt=prompt_obj.template,
-            role=prompt_obj.strategy_meta.get("role", "Assistant"),
-            directive=prompt_obj.strategy_meta.get("directive", "Help with the request"),
-            framework=prompt_obj.strategy_meta.get("framework", "General"),
+            role=role,
+            directive=directive,
+            framework=framework,
             guardrails=guardrails,
         )
 

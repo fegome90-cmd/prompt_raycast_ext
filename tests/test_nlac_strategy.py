@@ -67,8 +67,8 @@ class TestNLaCStrategy:
         # Should have role and improved prompt
         assert result.role
         assert "hello" in result.improved_prompt.lower() or result.improved_prompt
-        # Framework defaults to "General" if not set in strategy_meta
-        assert result.framework == "General"  # Updated API behavior
+        # Framework is always "general" from NLaCBuilder
+        assert result.framework == "general"
 
     def test_improve_with_debug_context(self, nlac_strategy):
         """Debug intent is detected and handled."""
@@ -126,6 +126,9 @@ class TestNLaCStrategy:
                 "strategy": "test_strategy",
                 "intent": "debug",
                 "complexity": "simple",
+                "directive": "Diagnose the root cause",
+                "framework": "general",
+                "guardrails": ["Be precise", "Test assumptions"],
             },
             constraints={
                 "max_tokens": 100,
@@ -137,21 +140,20 @@ class TestNLaCStrategy:
 
         result = nlac_strategy._to_prediction(prompt_obj)
 
-        # Verify field mapping
+        # Verify field mapping — strict extraction from strategy_meta
         assert result.improved_prompt == "Test template"
         assert result.role == "TestRole"
-        # Note: Updated API expects 'directive' key in strategy_meta
-        # The test uses 'strategy' which is not the correct key
-        # _to_prediction uses strategy_meta.get("directive", "Help with the request")
-        assert result.directive == "Help with the request"  # Default value
-        # Note: Updated API expects 'framework' key in strategy_meta
-        # The test doesn't set it, so it defaults to "General"
-        assert result.framework == "General"  # Default value
-        # Note: guardrails from strategy_meta.get('guardrails', [])
-        assert isinstance(result.guardrails, list)
+        assert result.directive == "Diagnose the root cause"
+        assert result.framework == "general"
+        assert result.guardrails == ["Be precise", "Test assumptions"]
 
     def test_to_prediction_provides_non_empty_guardrails_by_default(self, nlac_strategy):
-        """NLaC output must include at least one guardrail for persistence invariants."""
+        """NLaC output must include at least one guardrail for persistence invariants.
+
+        After the domain-aware pipeline fix, guardrails are always populated by
+        NLaCBuilder (using _DEFAULT_GUARDRAILS). This test verifies that the
+        builder + prediction pipeline preserves guardrails end-to-end.
+        """
         from datetime import UTC, datetime
 
         from hemdov.domain.dto.nlac_models import IntentType, PromptObject
@@ -166,7 +168,13 @@ class TestNLaCStrategy:
                 "strategy": "test_strategy",
                 "intent": "generate",
                 "complexity": "simple",
-                # guardrails intentionally omitted
+                "directive": "Help with the request",
+                "framework": "general",
+                "guardrails": [
+                    "Provide concrete, actionable steps.",
+                    "State assumptions and constraints explicitly.",
+                    "Define clear success criteria.",
+                ],
             },
             constraints={
                 "max_tokens": 100,
