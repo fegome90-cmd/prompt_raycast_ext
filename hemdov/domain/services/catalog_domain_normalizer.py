@@ -103,6 +103,9 @@ _DOMAIN_MAP: dict[str, str] = {
 # These should be normalized to "general" with a warning
 _UNMAPPABLE_DOMAINS = frozenset({"unknown", "NO_DOMAIN"})
 
+# Pre-lowercased lookup for O(1) case-insensitive matching
+_DOMAIN_MAP_LOWER: dict[str, str] = {k.lower(): v for k, v in _DOMAIN_MAP.items()}
+
 
 def normalize_catalog_domain(metadata: Mapping[str, object]) -> str:
     """
@@ -124,16 +127,11 @@ def normalize_catalog_domain(metadata: Mapping[str, object]) -> str:
     if normalized:
         return normalized
 
-    # Case-insensitive lookup
+    # Case-insensitive lookup (pre-lowercased dict for O(1))
     lower_domain = raw_domain.lower()
-    for key, value in _DOMAIN_MAP.items():
-        if key.lower() == lower_domain:
-            return value
-
-    # Fuzzy match: check if any canonical domain appears as substring
-    for canonical in CANONICAL_DOMAINS:
-        if canonical in lower_domain:
-            return canonical
+    normalized = _DOMAIN_MAP_LOWER.get(lower_domain)
+    if normalized:
+        return normalized
 
     # Default: treat unknown as general
     logger.debug(
@@ -154,7 +152,6 @@ def get_compatible_domains(query_domain: str) -> frozenset[str]:
     """
     compatibility: dict[str, frozenset[str]] = {
         "software": frozenset({"software", "general"}),
-        "database": frozenset({"software", "general"}),
         "healthcare": frozenset({"healthcare", "general"}),
         "writing": frozenset({"writing", "general"}),
         "business": frozenset({"business", "general"}),

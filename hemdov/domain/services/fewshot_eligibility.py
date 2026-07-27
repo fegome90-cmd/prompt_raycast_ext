@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 from hemdov.domain.services.catalog_domain_normalizer import (
     get_compatible_domains,
     normalize_catalog_domain,
 )
+
+if TYPE_CHECKING:
+    from hemdov.domain.services.knn_provider import FewShotExample
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +49,10 @@ class EligibilityDecision:
 class EligibilityResult:
     """Result of evaluating a batch of examples."""
 
-    accepted: list[object]  # FewShotExample objects that passed
+    accepted: list[FewShotExample]
     rejected_count: int
     rejected_by_domain: int
-    rejected_unknown: int
+    rejected_general: int
     compatible_domains: frozenset[str]
 
 
@@ -77,7 +80,7 @@ class FewShotEligibilityGate:
         self.unknown_threshold = unknown_threshold
         self.general_threshold = general_threshold
 
-    def evaluate_example(self, example: object) -> EligibilityDecision:
+    def evaluate_example(self, example: FewShotExample) -> EligibilityDecision:
         """
         Evaluate a single example for domain eligibility.
 
@@ -117,7 +120,7 @@ class FewShotEligibilityGate:
             threshold=0.0,
         )
 
-    def filter(self, examples: Sequence[object]) -> EligibilityResult:
+    def filter(self, examples: Sequence[FewShotExample]) -> EligibilityResult:
         """
         Filter a batch of examples by domain compatibility.
 
@@ -127,9 +130,9 @@ class FewShotEligibilityGate:
         Returns:
             EligibilityResult with accepted examples and stats
         """
-        accepted = []
+        accepted: list[FewShotExample] = []
         rejected_by_domain = 0
-        rejected_unknown = 0
+        rejected_general = 0
 
         for example in examples:
             decision = self.evaluate_example(example)
@@ -138,12 +141,12 @@ class FewShotEligibilityGate:
             else:
                 rejected_by_domain += 1
                 if decision.normalized_domain == "general":
-                    rejected_unknown += 1
+                    rejected_general += 1
 
         return EligibilityResult(
             accepted=accepted,
             rejected_count=rejected_by_domain,
             rejected_by_domain=rejected_by_domain,
-            rejected_unknown=rejected_unknown,
+            rejected_general=rejected_general,
             compatible_domains=self.compatible_domains,
         )

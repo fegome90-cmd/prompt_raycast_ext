@@ -68,13 +68,6 @@ class FewShotBudget:
         """Characters remaining in budget."""
         return max(0, self.max_total_chars - self.injected_chars)
 
-    def can_fit(self, example_chars: int) -> bool:
-        """Check if an example fits within budget."""
-        return (
-            self.injected_chars + example_chars <= self.max_total_chars
-            and self.rejected_count + (1 if not self.can_fit(example_chars) else 0) < self.max_examples
-        )
-
 
 def render_fewshot_example(
     example: FewShotExample,
@@ -220,6 +213,7 @@ class NLaCBuilder:
         fewshot_total_candidates = 0
         fewshot_domain_candidates = 0
         fewshot_domain_rejected_count = 0
+        eligibility_gate = None
 
         if self.knn_provider:
             techniques.append("knn-few-shot")
@@ -332,7 +326,7 @@ class NLaCBuilder:
             "fewshot_domain_candidates": fewshot_domain_candidates,
             "fewshot_domain_rejected_count": fewshot_domain_rejected_count,
             "query_domain": domain_classification.domain,
-            "compatible_domains": list(eligibility_gate.compatible_domains) if self.knn_provider else [],
+            "compatible_domains": list(eligibility_gate.compatible_domains) if eligibility_gate is not None else [],
             "knn_enabled": self.knn_provider is not None,
             "knn_failed": knn_failed,
             "knn_error": knn_error,

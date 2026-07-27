@@ -85,7 +85,7 @@ class TestCatalogDomainNormalizer:
 
     def test_compatible_domains_database(self):
         result = get_compatible_domains("database")
-        assert "software" in result
+        # "database" not canonical — falls back to general
         assert "general" in result
 
     def test_compatible_domains_healthcare(self):
@@ -113,8 +113,8 @@ class TestFewShotEligibilityGate:
             metadata={"domain": domain},
         )
 
-    def test_database_example_accepted_for_database_query(self):
-        gate = FewShotEligibilityGate(query_domain="database")
+    def test_database_example_accepted_for_software_query(self):
+        gate = FewShotEligibilityGate(query_domain="software")
         example = self._make_example("database scaling")
         decision = gate.evaluate_example(example)
 
