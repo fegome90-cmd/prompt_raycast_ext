@@ -469,24 +469,14 @@ class KNNProvider:
                 )
             return []
 
-        # Early return if we have fewer candidates than k
-        if len(candidates) <= k:
-            if len(candidates) < k:
-                logger.warning(
-                    f"Returning {len(candidates)} examples (requested k={k}). "
-                    f"Candidate pool exhausted - results may be lower quality than expected."
-                )
-            if return_metadata:
-                return FindExamplesResult(
-                    examples=candidates[:k],
-                    highest_similarity=1.0,  # No filtering done, assume max
-                    threshold_used=min_similarity,
-                    total_candidates=len(candidates),
-                    met_threshold=True,
-                )
-            return candidates[:k]
+        # Log warning if pool is small (but still compute similarity)
+        if len(candidates) < k:
+            logger.warning(
+                f"Candidate pool smaller than requested: {len(candidates)} < k={k}. "
+                f"Results may be lower quality than expected."
+            )
 
-        # Semantic search
+        # Semantic search — ALWAYS compute similarity, even with small pools
         if not self._vectorizer:
             raise KNNProviderError(
                 "KNNProvider vectorizer not initialized. "

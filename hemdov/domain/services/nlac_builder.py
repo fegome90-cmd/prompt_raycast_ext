@@ -23,6 +23,7 @@ from hemdov.domain.dto.nlac_models import (
 from hemdov.domain.services.complexity_analyzer import ComplexityAnalyzer, ComplexityLevel
 from hemdov.domain.services.directive_generator import DirectiveGenerator
 from hemdov.domain.services.domain_classifier import DomainClassifier
+from hemdov.domain.services.fewshot_eligibility import FewShotEligibilityGate
 from hemdov.domain.services.intent_classifier import IntentClassifier
 from hemdov.domain.services.knn_provider import (
     FewShotExample,
@@ -208,7 +209,7 @@ class NLaCBuilder:
         if complexity == ComplexityLevel.COMPLEX:
             techniques.append("rephrase-and-respond")
 
-        # Step 8: Fetch KNN examples (with abstention and budget)
+        # Step 8: Fetch KNN examples (with domain eligibility, budget, and abstention)
         knn_failed = False
         knn_error = None
         fewshot_examples: list[FewShotExample] = []
@@ -216,6 +217,9 @@ class NLaCBuilder:
         fewshot_highest_similarity = 0.0
         fewshot_met_threshold = False
         fewshot_rejected_reason: str | None = None
+        fewshot_total_candidates = 0
+        fewshot_domain_candidates = 0
+        fewshot_domain_rejected_count = 0
 
         if self.knn_provider:
             techniques.append("knn-few-shot")
@@ -226,7 +230,7 @@ class NLaCBuilder:
             has_expected_output = intent_str.startswith("refactor")
 
             try:
-                # Use metadata API for abstention decisions
+                # Fetch candidates from KNN
                 result: FindExamplesResult = self.knn_provider.find_examples_with_metadata(
                     intent=intent_str,
                     complexity=complexity.value,
@@ -237,8 +241,31 @@ class NLaCBuilder:
 
                 fewshot_highest_similarity = result.highest_similarity
                 fewshot_met_threshold = result.met_threshold
+                fewshot_total_candidates = result.total_candidates
 
-                if not result.met_threshold:
+                # Step 8b: Filter by domain eligibility BEFORE budget
+                eligibility_gate = FewShotEligibilityGate(
+                    query_domain=domain_classification.domain,
+                )
+                eligibility_result = eligibility_gate.filter(result.examples)
+                fewshot_domain_candidates = len(eligibility_result.accepted)
+                fewshot_domain_rejected_count = eligibility_result.rejected_count
+
+                if eligibility_result.rejected_count > 0:
+                    logger.info(
+                        f"KNN domain filter: {eligibility_result.rejected_count} examples "
+                        f"rejected for domain mismatch (query_domain={domain_classification.domain})"
+                    )
+
+                if not eligibility_result.accepted:
+                    # No domain-compatible examples
+                    fewshot_rejected_reason = "no_domain_candidates"
+                    logger.info(
+                        f"KNN abstained: no domain-compatible examples for "
+                        f"domain={domain_classification.domain}. "
+                        f"Returning clean base template."
+                    )
+                elif not result.met_threshold:
                     # ABSTAIN: no examples met similarity threshold
                     fewshot_rejected_reason = "below_threshold"
                     logger.info(
@@ -247,15 +274,16 @@ class NLaCBuilder:
                         f"Returning clean base template."
                     )
                 else:
-                    # Apply budget limits before injection
+                    # Apply budget limits to domain-compatible examples
                     fewshot_examples, fewshot_budget = self._apply_fewshot_budget(
-                        result.examples
+                        eligibility_result.accepted
                     )
                     if fewshot_budget.rejected_count > 0:
                         fewshot_rejected_reason = "budget_exceeded"
 
                 logger.info(
-                    f"KNN retrieval: {len(result.examples)} candidates, "
+                    f"KNN retrieval: {fewshot_total_candidates} total, "
+                    f"{fewshot_domain_candidates} domain-compatible, "
                     f"{len(fewshot_examples)} injected, "
                     f"highest_sim={result.highest_similarity:.3f}, "
                     f"met_threshold={result.met_threshold}"
@@ -300,6 +328,11 @@ class NLaCBuilder:
             "fewshot_highest_similarity": fewshot_highest_similarity,
             "fewshot_met_threshold": fewshot_met_threshold,
             "fewshot_rejected_reason": fewshot_rejected_reason,
+            "fewshot_total_candidates": fewshot_total_candidates,
+            "fewshot_domain_candidates": fewshot_domain_candidates,
+            "fewshot_domain_rejected_count": fewshot_domain_rejected_count,
+            "query_domain": domain_classification.domain,
+            "compatible_domains": list(eligibility_gate.compatible_domains) if self.knn_provider else [],
             "knn_enabled": self.knn_provider is not None,
             "knn_failed": knn_failed,
             "knn_error": knn_error,
