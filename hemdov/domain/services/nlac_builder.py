@@ -13,6 +13,7 @@ The "Compiler" for NLaC - builds structured prompts using:
 
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from hemdov.domain.dto.nlac_models import (
@@ -25,6 +26,7 @@ from hemdov.domain.services.domain_classifier import DomainClassifier
 from hemdov.domain.services.intent_classifier import IntentClassifier
 from hemdov.domain.services.knn_provider import (
     FewShotExample,
+    FindExamplesResult,
     KNNProvider,
     KNNProviderError,
     handle_knn_failure,
@@ -39,6 +41,89 @@ _DEFAULT_GUARDRAILS = [
     "State assumptions and constraints explicitly.",
     "Define clear success criteria.",
 ]
+
+# --- Few-shot injection budget constants ---
+# These limits prevent KNN examples from dominating the prompt.
+# A 141-char base template should never be inflated to 5000+ chars.
+MAX_FEWSHOT_EXAMPLES: int = 2
+MAX_EXAMPLE_INPUT_CHARS: int = 200
+MAX_EXAMPLE_OUTPUT_CHARS: int = 600
+MAX_TOTAL_FEWSHOT_CHARS: int = 1_200
+MAX_FEWSHOT_RATIO: float = 0.50  # examples ≤ 50% of base template
+
+
+@dataclass(frozen=True)
+class FewShotBudget:
+    """Tracks injection budget consumption."""
+
+    max_examples: int = MAX_FEWSHOT_EXAMPLES
+    max_output_chars: int = MAX_EXAMPLE_OUTPUT_CHARS
+    max_total_chars: int = MAX_TOTAL_FEWSHOT_CHARS
+    injected_chars: int = 0
+    rejected_count: int = 0
+    rejected_reasons: list[str] | None = None
+
+    def remaining(self) -> int:
+        """Characters remaining in budget."""
+        return max(0, self.max_total_chars - self.injected_chars)
+
+    def can_fit(self, example_chars: int) -> bool:
+        """Check if an example fits within budget."""
+        return (
+            self.injected_chars + example_chars <= self.max_total_chars
+            and self.rejected_count + (1 if not self.can_fit(example_chars) else 0) < self.max_examples
+        )
+
+
+def render_fewshot_example(
+    example: FewShotExample,
+    max_input_chars: int = MAX_EXAMPLE_INPUT_CHARS,
+    max_output_chars: int = MAX_EXAMPLE_OUTPUT_CHARS,
+) -> str | None:
+    """
+    Render a few-shot example within budget limits.
+
+    Truncates input/output to preserve complete structural units
+    (objective, pattern, constraints, expected format).
+    If the output cannot be meaningfully summarized, returns None.
+
+    Args:
+        example: The few-shot example to render
+        max_input_chars: Maximum characters for input section
+        max_output_chars: Maximum characters for output section
+
+    Returns:
+        Rendered string or None if example should be excluded
+    """
+    # Truncate input
+    input_text = example.input_idea
+    if len(input_text) > max_input_chars:
+        input_text = input_text[:max_input_chars].rsplit(" ", 1)[0] + "..."
+
+    # Truncate output — try to cut at a natural boundary
+    output_text = example.improved_prompt
+    if len(output_text) > max_output_chars:
+        # Try to cut at a section boundary (## or numbered list)
+        cut_at = max_output_chars
+        for marker in ["\n## ", "\n### ", "\n1. ", "\n- "]:
+            last_marker = output_text.rfind(marker, 0, max_output_chars)
+            if last_marker > max_output_chars // 2:
+                cut_at = last_marker
+                break
+        output_text = output_text[:cut_at].rstrip()
+        # Only include if we have at least 30% of the original
+        if len(output_text) < len(example.improved_prompt) * 0.3:
+            return None
+
+    parts = [f"**Input:** {input_text}"]
+    if example.input_context:
+        context = example.input_context
+        if len(context) > max_input_chars:
+            context = context[:max_input_chars].rsplit(" ", 1)[0] + "..."
+        parts.append(f"**Context:** {context}")
+    parts.append(f"**Output:** {output_text}")
+
+    return "\n".join(parts)
 
 
 class NLaCBuilder:
@@ -123,10 +208,14 @@ class NLaCBuilder:
         if complexity == ComplexityLevel.COMPLEX:
             techniques.append("rephrase-and-respond")
 
-        # Step 8: Fetch KNN examples
+        # Step 8: Fetch KNN examples (with abstention and budget)
         knn_failed = False
         knn_error = None
         fewshot_examples: list[FewShotExample] = []
+        fewshot_budget = FewShotBudget()
+        fewshot_highest_similarity = 0.0
+        fewshot_met_threshold = False
+        fewshot_rejected_reason: str | None = None
 
         if self.knn_provider:
             techniques.append("knn-few-shot")
@@ -137,16 +226,39 @@ class NLaCBuilder:
             has_expected_output = intent_str.startswith("refactor")
 
             try:
-                fewshot_examples = self.knn_provider.find_examples(
+                # Use metadata API for abstention decisions
+                result: FindExamplesResult = self.knn_provider.find_examples_with_metadata(
                     intent=intent_str,
                     complexity=complexity.value,
                     k=k,
                     has_expected_output=has_expected_output,
                     user_input=request.idea,
                 )
+
+                fewshot_highest_similarity = result.highest_similarity
+                fewshot_met_threshold = result.met_threshold
+
+                if not result.met_threshold:
+                    # ABSTAIN: no examples met similarity threshold
+                    fewshot_rejected_reason = "below_threshold"
+                    logger.info(
+                        f"KNN abstained: highest similarity {result.highest_similarity:.3f} "
+                        f"< threshold {result.threshold_used:.3f}. "
+                        f"Returning clean base template."
+                    )
+                else:
+                    # Apply budget limits before injection
+                    fewshot_examples, fewshot_budget = self._apply_fewshot_budget(
+                        result.examples
+                    )
+                    if fewshot_budget.rejected_count > 0:
+                        fewshot_rejected_reason = "budget_exceeded"
+
                 logger.info(
-                    f"Fetched {len(fewshot_examples)} KNN examples "
-                    f"for {intent_str}/{complexity.value}"
+                    f"KNN retrieval: {len(result.examples)} candidates, "
+                    f"{len(fewshot_examples)} injected, "
+                    f"highest_sim={result.highest_similarity:.3f}, "
+                    f"met_threshold={result.met_threshold}"
                 )
             except (KNNProviderError, ConnectionError, TimeoutError) as e:
                 # Expected transient failures - degrade gracefully
@@ -166,6 +278,9 @@ class NLaCBuilder:
             template = self._build_simple_template(request, role_selection.role, fewshot_examples)
 
         # Step 10: Build complete strategy metadata
+        base_template_length = len(template) - sum(
+            len(render_fewshot_example(ex) or "") for ex in fewshot_examples
+        )
         strategy_meta = {
             "strategy": strategy,
             "complexity": complexity.value,
@@ -179,7 +294,12 @@ class NLaCBuilder:
             "role_source": role_selection.source,
             "techniques": techniques,
             "rar_used": complexity == ComplexityLevel.COMPLEX,
+            # KNN observability
             "fewshot_count": len(fewshot_examples),
+            "fewshot_injected_chars": fewshot_budget.injected_chars,
+            "fewshot_highest_similarity": fewshot_highest_similarity,
+            "fewshot_met_threshold": fewshot_met_threshold,
+            "fewshot_rejected_reason": fewshot_rejected_reason,
             "knn_enabled": self.knn_provider is not None,
             "knn_failed": knn_failed,
             "knn_error": knn_error,
@@ -226,6 +346,62 @@ class NLaCBuilder:
         # Generate/Default
         else:
             return complexity.value  # "simple", "moderate", "complex"
+
+    def _apply_fewshot_budget(
+        self, examples: list[FewShotExample]
+    ) -> tuple[list[FewShotExample], FewShotBudget]:
+        """
+        Apply budget limits to few-shot examples.
+
+        Enforces:
+        - Max examples count
+        - Max output chars per example
+        - Max total injected chars
+
+        Args:
+            examples: Ranked examples from KNN (already sorted by similarity)
+
+        Returns:
+            Tuple of (filtered_examples, budget_used)
+        """
+        budget = FewShotBudget()
+        accepted: list[FewShotExample] = []
+        rejected_reasons: list[str] = []
+
+        for ex in examples:
+            # Check example count limit
+            if len(accepted) >= budget.max_examples:
+                rejected_reasons.append("max_examples")
+                break
+
+            # Render with budget limits
+            rendered = render_fewshot_example(ex)
+            if rendered is None:
+                rejected_reasons.append("output_too_large")
+                continue
+
+            # Check total char budget
+            if budget.injected_chars + len(rendered) > budget.max_total_chars:
+                rejected_reasons.append("budget_exceeded")
+                continue
+
+            accepted.append(ex)
+            budget = FewShotBudget(
+                max_examples=budget.max_examples,
+                max_output_chars=budget.max_output_chars,
+                max_total_chars=budget.max_total_chars,
+                injected_chars=budget.injected_chars + len(rendered),
+                rejected_count=budget.rejected_count + (1 if rejected_reasons else 0),
+                rejected_reasons=rejected_reasons or None,
+            )
+
+        if rejected_reasons:
+            logger.info(
+                f"KNN budget: {len(accepted)}/{len(examples)} examples accepted, "
+                f"rejected reasons: {rejected_reasons}"
+            )
+
+        return accepted, budget
 
     def _build_simple_template(
         self, request: NLaCRequest, role: str, fewshot_examples: list[FewShotExample] | None = None
@@ -280,7 +456,7 @@ class NLaCBuilder:
                     ]
                 )
 
-        # Add few-shot examples if available
+        # Add few-shot examples if available (budget already applied)
         if fewshot_examples:
             template_parts.extend(
                 [
@@ -291,20 +467,15 @@ class NLaCBuilder:
                 ]
             )
             for i, ex in enumerate(fewshot_examples, 1):
-                template_parts.extend(
-                    [
-                        f"## Example {i}",
-                        f"**Input:** {ex.input_idea}",
-                    ]
-                )
-                if ex.input_context:
-                    template_parts.append(f"**Context:** {ex.input_context}")
-                template_parts.extend(
-                    [
-                        f"**Output:** {ex.improved_prompt}",
-                        "",
-                    ]
-                )
+                rendered = render_fewshot_example(ex)
+                if rendered:
+                    template_parts.extend(
+                        [
+                            f"## Example {i}",
+                            rendered,
+                            "",
+                        ]
+                    )
 
         return "\n".join(template_parts)
 
@@ -379,7 +550,7 @@ class NLaCBuilder:
             if request.inputs.target_framework:
                 template_parts.append(f"\n**Framework:** {request.inputs.target_framework}")
 
-        # Add few-shot examples if available
+        # Add few-shot examples if available (budget already applied)
         if fewshot_examples:
             template_parts.extend(
                 [
@@ -390,20 +561,15 @@ class NLaCBuilder:
                 ]
             )
             for i, ex in enumerate(fewshot_examples[:3], 1):  # Limit to 3 for RAR
-                template_parts.extend(
-                    [
-                        f"### Example {i}",
-                        f"**Request:** {ex.input_idea}",
-                    ]
-                )
-                if ex.input_context:
-                    template_parts.append(f"**Context:** {ex.input_context}")
-                template_parts.extend(
-                    [
-                        f"**Response:** {ex.improved_prompt}",
-                        "",
-                    ]
-                )
+                rendered = render_fewshot_example(ex)
+                if rendered:
+                    template_parts.extend(
+                        [
+                            f"### Example {i}",
+                            rendered,
+                            "",
+                        ]
+                    )
 
         # Add requirements
         template_parts.extend(
