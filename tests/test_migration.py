@@ -131,33 +131,78 @@ class TestMigration:
 class TestAPIFunctionality:
     """Test that API functionality is preserved after migration."""
 
-    def test_api_routes_defined(self):
-        """Verify API routes are properly defined."""
+    def test_api_routes_defined(self) -> None:
+        """Verify public API routes are exposed through the OpenAPI schema."""
         sys.path.insert(0, str(PROJECT_ROOT))
         from api.main import app
 
-        # Get all route paths
-        routes = [route.path for route in app.routes]
+        paths = app.openapi()["paths"]
+        expected_paths = {
+            "/",
+            "/health",
+            "/api/v1/improve-prompt",
+            "/api/v1/evaluate-quality",
+            "/api/v1/history/",
+            "/api/v1/history/search",
+            "/api/v1/history/stats",
+            "/api/v1/metrics/summary",
+            "/api/v1/metrics/trends",
+            "/api/v1/metrics/compare",
+            "/api/v1/capabilities",
+        }
 
-        # Verify critical routes exist
-        assert "/health" in routes, "Health endpoint missing"
-        assert "/" in routes, "Root endpoint missing"
-
-    def test_api_has_cors_middleware(self):
-        """Verify CORS middleware is configured."""
-        sys.path.insert(0, str(PROJECT_ROOT))
-        from fastapi.middleware.cors import CORSMiddleware
-
-        from api.main import app
-
-        # Check if CORS middleware is present
-        has_cors = any(
-            isinstance(middleware, type) and issubclass(middleware, CORSMiddleware)
-            for middleware in [type(m) for m in app.user_middleware]
+        assert expected_paths <= set(paths), (
+            f"Missing API paths: {sorted(expected_paths - set(paths))}"
         )
+        assert "get" in paths["/health"], "Health endpoint missing GET"
+        assert "get" in paths["/"], "Root endpoint missing GET"
 
-        # Note: This might not catch all CORS configs, but it's a basic check
-        # The actual CORS is added via app.add_middleware which we verified exists in code
+    def test_api_cors_behavioral_matrix(self) -> None:
+        """Verify the authoritative CORS behavior for allowed/disallowed origins."""
+        sys.path.insert(0, str(PROJECT_ROOT))
+        from fastapi.testclient import TestClient
+
+        from api.main import app
+
+        client = TestClient(app)
+        allowed_origins = ("http://localhost:8001", "http://127.0.0.1:8001")
+
+        for origin in allowed_origins:
+            response = client.get("/", headers={"origin": origin})
+            assert response.status_code == 200
+            assert response.headers.get("access-control-allow-origin") == origin
+            assert "access-control-allow-credentials" not in response.headers
+
+        disallowed_origin = "http://evil.example"
+        response = client.get("/", headers={"origin": disallowed_origin})
+        assert response.status_code == 200
+        assert "access-control-allow-origin" not in response.headers
+        assert "access-control-allow-credentials" not in response.headers
+
+        allowed_preflight = client.options(
+            "/",
+            headers={
+                "origin": allowed_origins[0],
+                "access-control-request-method": "GET",
+                "access-control-request-headers": "X-Request-ID",
+            },
+        )
+        assert allowed_preflight.status_code == 200
+        assert allowed_preflight.headers.get("access-control-allow-origin") == allowed_origins[0]
+        assert "GET" in allowed_preflight.headers.get("access-control-allow-methods", "")
+        assert "access-control-allow-headers" in allowed_preflight.headers
+        assert "access-control-allow-credentials" not in allowed_preflight.headers
+
+        disallowed_preflight = client.options(
+            "/",
+            headers={
+                "origin": disallowed_origin,
+                "access-control-request-method": "GET",
+            },
+        )
+        assert disallowed_preflight.status_code == 400
+        assert "access-control-allow-origin" not in disallowed_preflight.headers
+        assert "access-control-allow-credentials" not in disallowed_preflight.headers
 
 
 if __name__ == "__main__":
