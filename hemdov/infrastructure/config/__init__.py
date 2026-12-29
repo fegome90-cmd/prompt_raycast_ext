@@ -5,8 +5,9 @@ Configuration management for DSPy modules and adapters.
 """
 
 import os
+from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Feature flags for NLaC pipeline (imported but kept separate)
@@ -63,6 +64,18 @@ class Settings(BaseSettings):
         if self.USE_KNN_FEWSHOT:
             return True
         return self.DSPY_FEWSHOT_ENABLED
+
+    # Execution engine & direct-engine profile settings
+    EXECUTION_ENGINE: Literal["dspy", "direct"] = "dspy"
+    LLM_PROFILES_PATH: str | None = None
+    LLM_DEFAULT_PROFILE: str | None = None
+    PERSISTENCE_TIMEOUT_SECONDS: float = Field(
+        default=2.0, gt=0.0, allow_inf_nan=False
+    )
+    INFERENCE_BREAKER_MAX_FAILURES: int = Field(default=5, ge=1)
+    INFERENCE_BREAKER_COOLDOWN_SECONDS: float = Field(
+        default=60.0, gt=0.0, allow_inf_nan=False
+    )
 
     # API Settings
     API_HOST: str = "127.0.0.1"

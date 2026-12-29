@@ -17,6 +17,7 @@ from pathlib import Path
 import aiosqlite
 
 from hemdov.domain.entities.prompt_history import PromptHistory
+from hemdov.domain.errors.persistence_exceptions import PersistenceOperationError
 from hemdov.domain.repositories.prompt_repository import PromptRepository
 from hemdov.infrastructure.config import Settings
 from hemdov.infrastructure.persistence.migrations import run_migrations
@@ -35,32 +36,62 @@ class SQLitePromptRepository(PromptRepository):
     - Graceful error handling
     """
 
-    def __init__(self, settings: Settings):
+    def __init__(
+        self, settings: Settings, *, close_timeout_seconds: float = 0.25
+    ):
         """
         Initialize SQLite repository with settings.
 
         Args:
             settings: Application settings with database configuration
+            close_timeout_seconds: Maximum time spent awaiting connection
+                cleanup during setup failure. Must be a positive number.
         """
+        if (
+            isinstance(close_timeout_seconds, bool)
+            or not isinstance(close_timeout_seconds, (int, float))
+            or not close_timeout_seconds > 0.0
+        ):
+            raise ValueError("close_timeout_seconds must be a positive number")
         self.settings = settings
         self.db_path = Path(settings.SQLITE_DB_PATH)
         self._connection: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        self._close_timeout_seconds = close_timeout_seconds
 
     async def _get_connection(self) -> aiosqlite.Connection:
-        """Get or create connection with lazy initialization."""
+        """Get or create connection with lazy initialization.
+
+        If connection setup fails after ``aiosqlite.connect`` succeeds,
+        ``self._connection`` is cleared first, the connection close is bounded
+        by ``close_timeout_seconds``, and the original exception is re-raised
+        untouched.
+        """
         if self._connection is None:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            self._connection = await aiosqlite.connect(self.db_path)
-            # Set row_factory to access columns by name
-            self._connection.row_factory = aiosqlite.Row
+            conn = await aiosqlite.connect(self.db_path)
+            self._connection = conn
             try:
-                await self._configure_connection(self._connection)
-            except (aiosqlite.Error, OSError, RuntimeError) as e:
-                logger.exception(f"Failed to configure SQLite connection: {e}")
-                # Clean up connection if configure fails
-                await self._connection.close()
+                # Set row_factory to access columns by name
+                conn.row_factory = aiosqlite.Row
+                await self._configure_connection(conn)
+            except BaseException:
                 self._connection = None
+                try:
+                    await asyncio.wait_for(
+                        conn.close(), timeout=self._close_timeout_seconds
+                    )
+                except (
+                    asyncio.TimeoutError,
+                    aiosqlite.Error,
+                    OSError,
+                    RuntimeError,
+                ) as close_error:
+                    logger.warning(
+                        "Failed to close SQLite connection during setup "
+                        "cleanup: %s",
+                        type(close_error).__name__,
+                    )
                 raise
         return self._connection
 
@@ -89,36 +120,58 @@ class SQLitePromptRepository(PromptRepository):
 
         Returns:
             ID of the inserted record
+
+        Raises:
+            PersistenceOperationError: If ``aiosqlite.Error`` (including
+                ``sqlite3.Error``) or ``OSError`` occurs while acquiring a
+                connection, executing the INSERT, or committing.
+
+        Cancellation / no-rollback caveat:
+            ``aiosqlite`` executes SQLite calls on a worker thread. Cancelling
+            an awaited ``save()`` call (for example via an upper-layer
+            ``asyncio.wait_for`` timeout) cancels only the caller's awaitable
+            future and does NOT guarantee rollback of a queued or in-flight
+            SQLite write in the worker thread.
+
+        Worker-thread teardown caveat:
+            ``aiosqlite.Connection.close()`` awaits ``self.stop()`` inside its
+            ``finally:`` block, so a C-level wedged SQLite worker thread cannot
+            be preempted even by ``close_timeout_seconds``.
         """
         async with self._lock:
-            conn = await self._get_connection()
+            try:
+                conn = await self._get_connection()
 
-            cursor = await conn.execute(
-                """
-                INSERT INTO prompt_history (
-                    created_at, original_idea, context, improved_prompt,
-                    role, directive, framework, guardrails, reasoning,
-                    confidence, backend, model, provider, latency_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    history.created_at,
-                    history.original_idea,
-                    history.context,
-                    history.improved_prompt,
-                    history.role,
-                    history.directive,
-                    history.framework,
-                    json.dumps(history.guardrails),
-                    history.reasoning,
-                    history.confidence,
-                    history.backend,
-                    history.model,
-                    history.provider,
-                    history.latency_ms,
-                ),
-            )
-            await conn.commit()
+                cursor = await conn.execute(
+                    """
+                    INSERT INTO prompt_history (
+                        created_at, original_idea, context, improved_prompt,
+                        role, directive, framework, guardrails, reasoning,
+                        confidence, backend, model, provider, latency_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        history.created_at,
+                        history.original_idea,
+                        history.context,
+                        history.improved_prompt,
+                        history.role,
+                        history.directive,
+                        history.framework,
+                        json.dumps(history.guardrails),
+                        history.reasoning,
+                        history.confidence,
+                        history.backend,
+                        history.model,
+                        history.provider,
+                        history.latency_ms,
+                    ),
+                )
+                await conn.commit()
+            except (aiosqlite.Error, OSError) as e:
+                raise PersistenceOperationError(
+                    f"SQLite save failed: {type(e).__name__}"
+                ) from e
 
             logger.debug(f"Saved prompt history (id={cursor.lastrowid})")
             return cursor.lastrowid

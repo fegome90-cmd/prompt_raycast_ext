@@ -25,6 +25,13 @@ from hemdov.domain.errors.llm_exceptions import (
     LLMUpstreamUnavailableError,
     UpstreamLLMError,
 )
+from hemdov.domain.errors.persistence_exceptions import PersistenceOperationError
+from hemdov.domain.errors.profile_exceptions import (
+    InferenceCircuitOpenError,
+    ProfileConfigError,
+    ProfileUnavailableError,
+    UnknownProfileError,
+)
 
 
 class ErrorCategory(Enum):
@@ -130,4 +137,9 @@ __all__ = [
     "LLMUpstreamTimeoutError",
     "LLMUpstreamFailureError",
     "LLMIncompleteResponseError",
+    "PersistenceOperationError",
+    "ProfileConfigError",
+    "UnknownProfileError",
+    "ProfileUnavailableError",
+    "InferenceCircuitOpenError",
 ]

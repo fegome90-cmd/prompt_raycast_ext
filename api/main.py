@@ -32,12 +32,18 @@ from slowapi.middleware import SlowAPIMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from api.capabilities_api import router as capabilities_router
 from api.exception_utils import create_exception_handlers
 from api.metrics_api import router as metrics_router
 from api.middleware import RequestIDMiddleware
 from api.prompt_history_api import router as history_router
-from api.prompt_improver_api import router as prompt_improver_router
+from api.prompt_improver_api import (
+    _metrics_calculator,
+    resolve_direct_prompt_repository,
+    router as prompt_improver_router,
+)
 from api.rate_limiter import limiter
+from hemdov.application import ImprovePromptUseCase
 from hemdov.infrastructure.adapters.deepseek_adapter import (
     DeepSeekNoFallbackChatAdapter,
     DeepSeekRouteConfigError,
@@ -50,6 +56,11 @@ from hemdov.infrastructure.adapters.litellm_dspy_adapter_prompt import (
     create_openai_adapter,
 )
 from hemdov.infrastructure.config import settings
+from hemdov.infrastructure.llm import (
+    KeyedCircuitBreaker,
+    ProviderRegistry,
+    load_profiles,
+)
 from hemdov.infrastructure.persistence.metrics_repository import SQLiteMetricsRepository
 from hemdov.interfaces import container
 
@@ -89,88 +100,130 @@ def _warn_provider_unavailable(provider: str) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Manage application lifecycle - initialize DSPy LM."""
+    """Manage application lifecycle for the selected execution engine."""
     global lm
 
-    # Initialize DSPy with appropriate LM
-    provider = settings.LLM_PROVIDER.lower()
-    temp = DEFAULT_TEMPERATURE.get(provider, 0.0)
+    registry = None
+    engine = settings.EXECUTION_ENGINE
 
-    if provider == "ollama":
-        lm = create_ollama_adapter(
-            model=settings.LLM_MODEL,
-            base_url=settings.LLM_BASE_URL,
-            temperature=temp,  # Uses 0.1 from DEFAULT_TEMPERATURE
+    if engine == "direct":
+        lm = None
+        loaded_profiles = load_profiles(settings)
+        registry = ProviderRegistry(
+            loaded_profiles,
+            transport_factory=getattr(app.state, "direct_transport_factory", None),
         )
-    elif provider == "gemini":
-        api_key = settings.resolve_api_key("GEMINI_API_KEY", "LLM_API_KEY")
-        if not _is_locally_valid_key(api_key):
-            lm = None
-            _warn_provider_unavailable(provider)
-        else:
-            lm = create_gemini_adapter(
+        inference_breaker = KeyedCircuitBreaker(
+            max_failures=settings.INFERENCE_BREAKER_MAX_FAILURES,
+            cooldown_seconds=settings.INFERENCE_BREAKER_COOLDOWN_SECONDS,
+        )
+        persistence_breaker = KeyedCircuitBreaker(
+            max_failures=5,
+            cooldown_seconds=300.0,
+        )
+        use_case = ImprovePromptUseCase(
+            registry=registry,
+            inference_breaker=inference_breaker,
+            persistence_breaker=persistence_breaker,
+            prompt_repository_getter=lambda: resolve_direct_prompt_repository(settings),
+            metrics_calculator=_metrics_calculator,
+            total_timeout_seconds=119.0,
+            inference_timeout_seconds=115.0,
+            persistence_timeout_seconds=settings.PERSISTENCE_TIMEOUT_SECONDS,
+            sqlite_enabled=settings.SQLITE_ENABLED,
+        )
+        app.state.execution_engine = "direct"
+        app.state.provider_registry = registry
+        app.state.inference_circuit_breaker = inference_breaker
+        app.state.persistence_circuit_breaker = persistence_breaker
+        app.state.improve_prompt_use_case = use_case
+        app.state.legacy_available = registry.is_default_available()
+    else:
+        # Initialize DSPy with appropriate LM
+        provider = settings.LLM_PROVIDER.lower()
+        temp = DEFAULT_TEMPERATURE.get(provider, 0.0)
+
+        if provider == "ollama":
+            lm = create_ollama_adapter(
                 model=settings.LLM_MODEL,
-                api_key=api_key,
-                temperature=temp,  # Uses 0.0 from DEFAULT_TEMPERATURE
+                base_url=settings.LLM_BASE_URL,
+                temperature=temp,  # Uses 0.1 from DEFAULT_TEMPERATURE
             )
-    elif provider == "deepseek":
-        api_key = settings.resolve_api_key("DEEPSEEK_API_KEY")
-        if api_key is not None and not _is_locally_valid_key(api_key, prefix="sk-"):
-            lm = None
-            _warn_provider_unavailable(provider)
-        else:
-            try:
-                lm = create_deepseek_adapter(
-                    model=settings.LLM_MODEL,
-                    api_key=api_key,
-                    api_base=settings.DEEPSEEK_API_BASE,
-                    temperature=temp,
-                    use_v3_signature=True,
-                    strict_api_route=True,
-                )
-            except DeepSeekRouteConfigError:
+        elif provider == "gemini":
+            api_key = settings.resolve_api_key("GEMINI_API_KEY", "LLM_API_KEY")
+            if not _is_locally_valid_key(api_key):
                 lm = None
                 _warn_provider_unavailable(provider)
-    elif provider == "openai":
-        api_key = settings.resolve_api_key("OPENAI_API_KEY", "LLM_API_KEY")
-        if not _is_locally_valid_key(api_key):
-            lm = None
-            _warn_provider_unavailable(provider)
-        else:
-            lm = create_openai_adapter(
-                model=settings.LLM_MODEL,
-                api_key=api_key,
-                temperature=temp,  # Uses 0.0 from DEFAULT_TEMPERATURE
+            else:
+                lm = create_gemini_adapter(
+                    model=settings.LLM_MODEL,
+                    api_key=api_key,
+                    temperature=temp,  # Uses 0.0 from DEFAULT_TEMPERATURE
+                )
+        elif provider == "deepseek":
+            api_key = settings.resolve_api_key("DEEPSEEK_API_KEY")
+            if api_key is not None and not _is_locally_valid_key(api_key, prefix="sk-"):
+                lm = None
+                _warn_provider_unavailable(provider)
+            else:
+                try:
+                    lm = create_deepseek_adapter(
+                        model=settings.LLM_MODEL,
+                        api_key=api_key,
+                        api_base=settings.DEEPSEEK_API_BASE,
+                        temperature=temp,
+                        use_v3_signature=True,
+                        strict_api_route=True,
+                    )
+                except DeepSeekRouteConfigError:
+                    lm = None
+                    _warn_provider_unavailable(provider)
+        elif provider == "openai":
+            api_key = settings.resolve_api_key("OPENAI_API_KEY", "LLM_API_KEY")
+            if not _is_locally_valid_key(api_key):
+                lm = None
+                _warn_provider_unavailable(provider)
+            else:
+                lm = create_openai_adapter(
+                    model=settings.LLM_MODEL,
+                    api_key=api_key,
+                    temperature=temp,  # Uses 0.0 from DEFAULT_TEMPERATURE
+                )
+        elif provider == "anthropic":
+            api_key = settings.resolve_api_key(
+                "ANTHROPIC_API_KEY",
+                "HEMDOV_ANTHROPIC_API_KEY",
+                "LLM_API_KEY",
             )
-    elif provider == "anthropic":
-        api_key = settings.resolve_api_key(
-            "ANTHROPIC_API_KEY",
-            "HEMDOV_ANTHROPIC_API_KEY",
-            "LLM_API_KEY",
-        )
-        if not _is_locally_valid_key(api_key):
-            lm = None
-            _warn_provider_unavailable(provider)
+            if not _is_locally_valid_key(api_key):
+                lm = None
+                _warn_provider_unavailable(provider)
+            else:
+                lm = create_anthropic_adapter(
+                    model=settings.LLM_MODEL,
+                    api_key=api_key,
+                    base_url=settings.LLM_BASE_URL,
+                    temperature=temp,  # Uses 0.0 from DEFAULT_TEMPERATURE
+                )
         else:
-            lm = create_anthropic_adapter(
-                model=settings.LLM_MODEL,
-                api_key=api_key,
-                base_url=settings.LLM_BASE_URL,
-                temperature=temp,  # Uses 0.0 from DEFAULT_TEMPERATURE
-            )
-    else:
-        raise ValueError(f"Unsupported LLM provider: {settings.LLM_PROVIDER}")
+            raise ValueError(f"Unsupported LLM provider: {settings.LLM_PROVIDER}")
 
-    # Configure Legacy separately from the local structural NLaC path.
-    if provider == "deepseek":
-        dspy.settings.configure(lm=lm, adapter=DeepSeekNoFallbackChatAdapter())
-    else:
-        dspy.settings.configure(lm=lm)
-    app.state.legacy_available = lm is not None
+        # Configure Legacy separately from the local structural NLaC path.
+        if provider == "deepseek":
+            dspy.settings.configure(lm=lm, adapter=DeepSeekNoFallbackChatAdapter())
+        else:
+            dspy.settings.configure(lm=lm)
+        app.state.legacy_available = lm is not None
+        app.state.execution_engine = "dspy"
+        app.state.provider_registry = None
+        app.state.inference_circuit_breaker = None
+        app.state.persistence_circuit_breaker = None
+        app.state.improve_prompt_use_case = None
+
     app.state.nlac_available = True
     app.state.provider_auth_status = "not_verified"
 
-    # Register metrics repository for metrics endpoints
+    # Register metrics repository for metrics endpoints (shared by both engines)
     try:
         metrics_db_path = "data/metrics.db"  # Separate from prompt_history.db
         metrics_repo = SQLiteMetricsRepository(metrics_db_path)
@@ -180,12 +233,22 @@ async def lifespan(app: FastAPI):
     except (ConnectionError, OSError, RuntimeError) as e:
         logger.warning(f"Failed to initialize metrics repository: {type(e).__name__}: {e}")
 
-    logger.info("Legacy configured=%s; local NLaC available; provider auth not tested", lm is not None)
+    logger.info(
+        "Execution engine=%s; legacy configured=%s; local NLaC available; "
+        "provider auth not tested",
+        engine,
+        getattr(app.state, "legacy_available", False),
+    )
 
-    yield
-
-    logger.info("Shutting down DSPy backend...")
-    await container.shutdown()
+    try:
+        yield
+    finally:
+        logger.info("Shutting down backend...")
+        try:
+            if registry is not None:
+                await registry.aclose()
+        finally:
+            await container.shutdown()
 
 
 # Create FastAPI app
@@ -198,6 +261,12 @@ app = FastAPI(
 app.state.legacy_available = False
 app.state.nlac_available = True
 app.state.provider_auth_status = "not_verified"
+app.state.execution_engine = settings.EXECUTION_ENGINE
+app.state.provider_registry = None
+app.state.inference_circuit_breaker = None
+app.state.persistence_circuit_breaker = None
+app.state.improve_prompt_use_case = None
+app.state.direct_transport_factory = None
 
 # Rate limiting setup
 app.state.limiter = limiter
@@ -253,6 +322,7 @@ app.add_middleware(CSPMiddleware)
 
 # Include routers
 app.include_router(prompt_improver_router)
+app.include_router(capabilities_router)
 app.include_router(metrics_router)
 app.include_router(history_router)
 
@@ -300,12 +370,22 @@ async def health_check(
         raise HTTPException(status_code=503, detail="Service unavailable (simulated)")
 
     legacy_ready = getattr(app.state, "legacy_available", False) is True
+    provider = settings.LLM_PROVIDER
+    model = settings.LLM_MODEL
+    engine = getattr(app.state, "execution_engine", settings.EXECUTION_ENGINE)
+    if engine == "direct":
+        registry = getattr(app.state, "provider_registry", None)
+        if registry is not None:
+            summary = registry.get_default_summary()
+            if summary is not None:
+                provider = summary.provider
+                model = summary.model
 
     if simulate == HealthState.DEGRADED:
         return {
             "status": "degraded",
-            "provider": settings.LLM_PROVIDER,
-            "model": settings.LLM_MODEL,
+            "provider": provider,
+            "model": model,
             "dspy_configured": legacy_ready,
             "legacy_available": legacy_ready,
             "nlac_available": True,
@@ -315,8 +395,8 @@ async def health_check(
 
     return {
         "status": "healthy",
-        "provider": settings.LLM_PROVIDER,
-        "model": settings.LLM_MODEL,
+        "provider": provider,
+        "model": model,
         "dspy_configured": legacy_ready,
         "legacy_available": legacy_ready,
         "nlac_available": True,
@@ -332,6 +412,7 @@ async def root():
         "version": "1.0.0",
         "endpoints": {
             "health": "/health",
+            "capabilities": "/api/v1/capabilities",
             "improve_prompt": "/api/v1/improve-prompt",
             "evaluate_quality": "/api/v1/evaluate-quality",
             "history": "/api/v1/history/",
