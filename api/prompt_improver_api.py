@@ -6,8 +6,9 @@ Supports both zero-shot and few-shot modes.
 """
 
 import asyncio
-import hashlib
 import logging
+import math
+import sqlite3
 import time
 import uuid
 from enum import Enum
@@ -22,18 +23,34 @@ from api.rate_limiter import limiter
 from api.quality_gates import GateReport, evaluate_output, get_template_summary
 from eval.src.dspy_prompt_improver import PromptImprover
 from eval.src.strategy_selector import StrategySelector
+from hemdov.application import ImprovePromptCommand
 from hemdov.domain.entities.prompt_history import PromptHistory
-from hemdov.domain.errors import UpstreamLLMError
+from hemdov.domain.errors import (
+    InferenceCircuitOpenError,
+    PersistenceOperationError,
+    ProfileUnavailableError,
+    UnknownProfileError,
+    UpstreamLLMError,
+)
 from hemdov.domain.metrics.evaluators import (
     ImpactData,
     PromptMetricsCalculator,
 )
 from hemdov.domain.repositories.prompt_repository import PromptRepository
+from hemdov.domain.services.prompt_response_helpers import (
+    classify_intent,
+    generate_stable_prompt_id,
+    normalize_framework,
+)
 from hemdov.infrastructure.config import Settings
 from hemdov.infrastructure.persistence.sqlite_prompt_repository import SQLitePromptRepository
 from hemdov.interfaces import container
 
 logger = logging.getLogger(__name__)
+
+LEGACY_UNAVAILABLE_DETAIL = (
+    "Legacy model configuration unavailable. Local NLaC remains available."
+)
 
 
 class DegradationFlag(str, Enum):
@@ -94,38 +111,8 @@ def _extract_confidence(result: Any) -> float | None:
 
 
 def normalize_framework_for_history(framework_raw: str) -> tuple[str, bool]:
-    """Normalize model framework output to PromptHistory-allowed enum values.
-
-    Returns:
-        tuple[framework, used_fallback]:
-            - framework: normalized enum value for PromptHistory
-            - used_fallback: True when heuristic matching failed and safe default was used
-    """
-    normalized = framework_raw.strip().lower()
-    valid_frameworks = {
-        "chain-of-thought",
-        "tree-of-thoughts",
-        "decomposition",
-        "role-playing",
-        "general",
-    }
-
-    if normalized in valid_frameworks:
-        return normalized, False
-
-    if "decomp" in normalized:
-        return "decomposition", False
-    if "chain" in normalized or "cot" in normalized:
-        return "chain-of-thought", False
-    if "tree" in normalized or "tot" in normalized:
-        return "tree-of-thoughts", False
-    if "role" in normalized:
-        return "role-playing", False
-    if "general" in normalized:
-        return "general", False
-
-    # Safe default that preserves write path stability for unknown framework variants.
-    return "decomposition", True
+    """Normalize model framework output to PromptHistory-allowed enum values."""
+    return normalize_framework(framework_raw)
 
 
 router = APIRouter(prefix="/api/v1", tags=["prompts"])
@@ -135,34 +122,13 @@ _circuit_breaker = CircuitBreaker(max_failures=5, timeout_seconds=300)
 
 
 def _classify_intent(idea: str, context: str) -> str:
-    """
-    Classify intent based on keyword matching.
-
-    Simple heuristic for test compatibility.
-    Returns uppercase intent string (DEBUG, REFACTOR, GENERATE, EXPLAIN).
-    """
-    combined = f"{idea} {context}".lower()
-
-    # Priority order for keyword matching
-    if any(kw in combined for kw in ["bug", "fix", "debug", "error", "issue", "fail"]):
-        return "DEBUG"
-    elif any(kw in combined for kw in ["refactor", "rewrite", "clean", "improve code"]):
-        return "REFACTOR"
-    elif any(kw in combined for kw in ["explain", "how does", "describe", "what is"]):
-        return "EXPLAIN"
-    else:
-        return "GENERATE"
+    """Classify intent using shared pure domain heuristics."""
+    return classify_intent(idea, context)
 
 
 def _generate_stable_prompt_id(idea: str, context: str, mode: str) -> str:
-    """
-    Generate stable prompt ID from request hash.
-
-    Identical requests produce the same ID for cache compatibility.
-    """
-    content = f"{idea}|{context}|{mode}"
-    hash_obj = hashlib.sha256(content.encode())
-    return str(uuid.UUID(bytes=hash_obj.digest()[:16]))
+    """Generate stable prompt ID from request hash via shared domain helper."""
+    return generate_stable_prompt_id(idea, context, mode)
 
 # Metrics calculator
 _metrics_calculator = PromptMetricsCalculator()
@@ -193,6 +159,36 @@ async def get_repository(settings: Settings) -> PromptRepository | None:
         return repo
 
 
+async def resolve_direct_prompt_repository(settings: Settings) -> PromptRepository | None:
+    """Resolve the repository for the direct engine without legacy breakers.
+
+    Checks only ``SQLITE_ENABLED`` and the container. It never calls the legacy
+    ``get_repository()`` helper nor the legacy ``_circuit_breaker``.
+    """
+    if not settings.SQLITE_ENABLED:
+        return None
+    try:
+        return container.get(PromptRepository)
+    except ValueError:
+        repo = SQLitePromptRepository(settings)
+        container.register(PromptRepository, repo)
+
+        async def cleanup():
+            await repo.close()
+
+        container.add_cleanup_hook(cleanup)
+        return repo
+
+
+def _unknown_profile_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=400,
+        content={
+            "detail": "Validation error in 'body.profile': unknown profile",
+            "error_code": "unknown_profile",
+        },
+    )
+
 
 class ImprovePromptRequest(BaseModel):
     idea: str = Field(..., min_length=5, description="User's raw idea (min 5 characters)")
@@ -201,6 +197,7 @@ class ImprovePromptRequest(BaseModel):
         default="legacy",
         description="Execution mode: 'legacy' (DSPy) or 'nlac' (NLaC pipeline)"
     )
+    profile: str | None = Field(default=None, max_length=64)
 
     @field_validator("mode")
     @classmethod
@@ -209,6 +206,24 @@ class ImprovePromptRequest(BaseModel):
         if v not in ("legacy", "nlac"):
             raise ValueError("mode must be 'legacy' or 'nlac'")
         return v
+
+    @field_validator("idea")
+    @classmethod
+    def validate_idea(cls, v: str) -> str:
+        """Reject whitespace-only ideas without altering valid formatting."""
+        if not v.strip():
+            raise ValueError("idea cannot be empty or whitespace-only")
+        return v
+
+    @field_validator("profile")
+    @classmethod
+    def validate_profile(cls, v: str | None) -> str | None:
+        """Reject blank profile names and strip surrounding whitespace."""
+        if v is None:
+            return None
+        if not v.strip():
+            raise ValueError("profile cannot be empty or whitespace-only")
+        return v.strip()
 
 
 class ImprovePromptResponse(BaseModel):
@@ -362,15 +377,145 @@ async def improve_prompt(req: ImprovePromptRequest, request: Request):
     """
     # Get settings
     # Note: Pydantic validators automatically handle:
-    # - idea min_length validation (422 error)
-    # - mode required validation (422 error)
+    # - idea min_length and whitespace-only validation (400 via handler)
+    # - mode required validation
+    # - profile blank validation
     settings = container.get(Settings)
+    engine = getattr(
+        request.app.state, "execution_engine", settings.EXECUTION_ENGINE
+    )
+
+    # Precedence step 2: profile is never allowed with NLaC mode.
+    if req.mode == "nlac" and req.profile is not None:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": (
+                    "Validation error in 'body.profile': "
+                    "profile is not allowed with mode 'nlac'"
+                ),
+                "error_code": "profile_not_allowed",
+            },
+        )
+
+    if req.mode == "legacy":
+        if engine == "direct":
+            registry = getattr(request.app.state, "provider_registry", None)
+            # Precedence step 4: unknown explicit profile -> 400 even if all unusable.
+            if (
+                req.profile is not None
+                and registry is not None
+                and not registry.has_profile(req.profile)
+            ):
+                return _unknown_profile_response()
+            # Precedence step 5: unavailable resolved profile -> 503.
+            if registry is None:
+                raise HTTPException(status_code=503, detail=LEGACY_UNAVAILABLE_DETAIL)
+            resolved_profile_id = (
+                req.profile if req.profile is not None else registry.default_profile_id
+            )
+            if (
+                resolved_profile_id is None
+                or not registry.has_profile(resolved_profile_id)
+                or registry.get_adapter(resolved_profile_id) is None
+            ):
+                raise HTTPException(status_code=503, detail=LEGACY_UNAVAILABLE_DETAIL)
+        else:
+            # dspy mode exposes only the synthetic "default" profile.
+            if req.profile is not None and req.profile != "default":
+                return _unknown_profile_response()
+            if getattr(request.app.state, "legacy_available", False) is not True:
+                raise HTTPException(status_code=503, detail=LEGACY_UNAVAILABLE_DETAIL)
+
+    if req.mode == "legacy" and engine == "direct":
+        use_case = getattr(request.app.state, "improve_prompt_use_case", None)
+        if use_case is None:
+            raise HTTPException(status_code=503, detail=LEGACY_UNAVAILABLE_DETAIL)
+        request_id = getattr(request.state, "request_id", None)
+        try:
+            result = await use_case.execute(
+                ImprovePromptCommand(
+                    idea=req.idea,
+                    context=req.context,
+                    mode=req.mode,
+                    profile_id=req.profile,
+                    request_id=request_id,
+                )
+            )
+        except InferenceCircuitOpenError as e:
+            retry_after_seconds = max(1, math.ceil(e.retry_after_seconds or 1.0))
+            logger.warning(
+                "event=inference_circuit_open profile_id=%s retry_after_seconds=%s",
+                e.profile_id,
+                retry_after_seconds,
+            )
+            return JSONResponse(
+                status_code=503,
+                content={"detail": e.public_detail, "error_code": e.error_code},
+                headers={"Retry-After": str(retry_after_seconds)},
+            )
+        except UnknownProfileError:
+            return _unknown_profile_response()
+        except ProfileUnavailableError:
+            raise HTTPException(status_code=503, detail=LEGACY_UNAVAILABLE_DETAIL)
+        except UpstreamLLMError as e:
+            logger.error(
+                "Upstream LLM error | error_type=%s http_status=%s error_code=%s engine=direct",
+                type(e).__name__,
+                e.http_status,
+                e.error_code,
+            )
+            return JSONResponse(
+                status_code=e.http_status,
+                content={"detail": e.public_detail, "error_code": e.error_code},
+            )
+        except asyncio.TimeoutError:
+            return JSONResponse(
+                status_code=504,
+                content={
+                    "detail": "LLM provider request timed out. Please try again.",
+                    "error_code": "llm_timeout",
+                },
+            )
+        except (ConnectionError, OSError) as e:
+            logger.error(
+                "Connection/IO error during prompt improvement: %s: %s",
+                type(e).__name__,
+                e,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Service temporarily unavailable. Please try again.",
+            ) from None
+        except (ValueError, TypeError, AttributeError) as e:
+            logger.error(
+                "Invalid input or data error: %s: %s", type(e).__name__, e
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid request: {type(e).__name__}",
+            ) from None
+
+        return ImprovePromptResponse(
+            improved_prompt=result.improved_prompt,
+            role=result.role,
+            directive=result.directive,
+            framework=result.framework,
+            guardrails=result.guardrails,
+            reasoning=result.reasoning,
+            confidence=result.confidence,
+            backend=result.backend,
+            prompt_id=result.prompt_id,
+            strategy=result.strategy,
+            intent=result.intent,
+            strategy_meta=result.strategy_meta,
+            metrics_warning=result.metrics_warning,
+            degradation_flags=result.degradation_flags,
+        )
 
     # Use StrategySelector for intelligent strategy routing
     # NLaC mode is enabled when req.mode == "nlac"
     use_nlac = req.mode == "nlac"
-    if not use_nlac and getattr(request.app.state, "legacy_available", False) is not True:
-        raise HTTPException(status_code=503, detail="Legacy model configuration unavailable. Local NLaC remains available.")
     selector = await get_strategy_selector(settings, use_nlac=use_nlac)
     strategy = selector.select(req.idea, req.context)
     complexity = selector.get_complexity(req.idea, req.context)
@@ -846,7 +991,13 @@ async def _save_history_async(
         success = True
         logger.info(f"Saved prompt history to database (latency: {latency_ms}ms)")
 
-    except (ConnectionError, OSError, TimeoutError) as e:
+    except (
+        ConnectionError,
+        OSError,
+        TimeoutError,
+        sqlite3.Error,
+        PersistenceOperationError,
+    ) as e:
         # Record failure on circuit breaker
         await _circuit_breaker.record_failure()
         logger.error(

@@ -9,6 +9,7 @@ Tests cover:
 4. Graceful degradation when persistence is disabled
 """
 
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -283,6 +284,31 @@ class TestImprovePromptValidationError:
         assert response.status_code == 400
         data = response.json()
         assert "detail" in data
+
+    def test_improve_prompt_validation_error_five_space_idea_rejected_before_strategy(
+        self, client
+    ):
+        """
+        GREEN: Five-space idea passes min_length but must still return 400
+        before any strategy selection or inference occurs.
+        """
+        with patch(
+            "api.prompt_improver_api.get_strategy_selector",
+            new_callable=AsyncMock,
+        ) as mock_get_selector:
+            response = client.post(
+                "/api/v1/improve-prompt",
+                json={
+                    "idea": "     ",
+                    "context": "Need architecture process"
+                }
+            )
+
+        assert response.status_code == 400
+        data = response.json()
+        assert "detail" in data
+        assert "idea cannot be empty or whitespace-only" in data["detail"]
+        mock_get_selector.assert_not_awaited()
 
 
 class TestHealthCheck:
@@ -708,3 +734,53 @@ class TestNonBlockingSave:
                     # Should respond immediately (< 100ms), not wait for save
                     assert response.status_code == 200
                     assert elapsed < 0.5, f"Response took {elapsed:.2f}s, should be < 0.5s (non-blocking)"
+
+
+class TestPersistenceBreakerSqliteErrors:
+    """sqlite3 driver errors in _save_history_async record breaker failure."""
+
+    async def test_sqlite_operational_error_records_persistence_breaker_failure(self):
+        import api.prompt_improver_api as api_module
+        from hemdov.infrastructure.config import Settings
+
+        class FailingRepo:
+            async def save(self, history):
+                raise sqlite3.OperationalError("database is locked")
+
+        async def _get_failing_repo(settings):
+            return FailingRepo()
+
+        result = MagicMock()
+        result.improved_prompt = "Synthetic improved prompt"
+        result.role = "Synthetic role"
+        result.directive = "Synthetic directive"
+        result.framework = "chain-of-thought"
+        result.guardrails = "guardrail one\nguardrail two"
+        result.reasoning = None
+        result.confidence = 0.5
+
+        mock_breaker = MagicMock()
+        mock_breaker.record_failure = AsyncMock()
+        mock_breaker.record_success = AsyncMock()
+        mock_breaker.should_attempt = AsyncMock(return_value=True)
+
+        with (
+            patch.object(api_module, "_circuit_breaker", mock_breaker),
+            patch(
+                "api.prompt_improver_api.get_repository",
+                new=_get_failing_repo,
+            ),
+        ):
+            await api_module._save_history_async(
+                settings=Settings(SQLITE_ENABLED=True, _env_file=None),
+                original_idea="Synthetic original idea",
+                context="Synthetic context",
+                result=result,
+                backend="simple",
+                latency_ms=12,
+                mode="legacy",
+                request_id="req-synthetic",
+            )
+
+        mock_breaker.record_failure.assert_awaited_once()
+        mock_breaker.record_success.assert_not_awaited()

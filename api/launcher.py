@@ -21,6 +21,7 @@ if _REPO_ROOT not in sys.path:
 import uvicorn
 
 from hemdov.infrastructure.config import Settings, is_allowed_bind_host, settings
+from hemdov.infrastructure.llm.profile_loader import load_profiles
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,12 @@ def validate_server_binding(settings: Settings) -> None:
     )
 
 
+def validate_engine_startup(settings: Settings) -> None:
+    """Fail closed on invalid engine startup configuration before binding."""
+    if settings.EXECUTION_ENGINE == "direct":
+        load_profiles(settings)
+
+
 def main(argv: list[str] | None = None) -> None:
     """Run the backend server or print the resolved non-secret configuration."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -63,6 +70,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     validate_server_binding(settings)
+    validate_engine_startup(settings)
     uvicorn.run(
         "api.main:app",
         host=settings.API_HOST,
