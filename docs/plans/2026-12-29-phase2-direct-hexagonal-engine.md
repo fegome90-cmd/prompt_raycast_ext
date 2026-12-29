@@ -817,7 +817,8 @@ Secret resolution & deterministic availability rule (`load_profiles(settings)` i
 
 ```bash
 set -euo pipefail
-cd "$(git rev-parse --show-toplevel)"
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
 
 # 1. Dependency lockfile hygiene (strict — no || true; confirm litellm/openai/pydantic-settings unchanged vs immutable baseline 351ab7b4d22d817db035998dae08b94c73111538)
 uv lock --check

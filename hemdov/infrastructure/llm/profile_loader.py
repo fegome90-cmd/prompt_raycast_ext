@@ -225,13 +225,21 @@ def _validate_hostname_idna(
         return
     except ValueError:
         pass
-    try:
-        encoded = idna.encode(hostname.lower())
-        idna.decode(encoded)
-    except (idna.IDNAError, ValueError, UnicodeError):
-        raise ProfileConfigError(
-            f"Profile {profile_id!r}: invalid {field_name}"
-        ) from None
+    normalized = hostname.lower()
+    stripped = normalized[:-1] if normalized.endswith(".") else normalized
+    if not stripped or len(stripped) > 253:
+        raise ProfileConfigError(f"Profile {profile_id!r}: invalid {field_name}")
+    for label in stripped.split("."):
+        if not label or len(label) > 63:
+            raise ProfileConfigError(f"Profile {profile_id!r}: invalid {field_name}")
+        if label.startswith("xn--") or not label.isascii():
+            try:
+                encoded = idna.encode(label)
+                idna.decode(encoded)
+            except (idna.IDNAError, ValueError, UnicodeError):
+                raise ProfileConfigError(
+                    f"Profile {profile_id!r}: invalid {field_name}"
+                ) from None
 
 
 def _validate_base_url(base_url: str, *, profile_id: str) -> tuple[SplitResult, str]:

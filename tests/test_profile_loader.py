@@ -592,6 +592,23 @@ def test_valid_idna2008_punycode_and_ipv6_loopback_urls_accepted(
     assert ipv6_loaded.profiles[0].available is True
 
 
+def test_ascii_underscore_service_hostnames_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MY_CUSTOM_KEY", "sk-" + "synthetic-service-key")
+    entry = _loopback_entry(
+        id="service-alias",
+        base_url="https://llm_gateway.internal/v1",
+        proxy_url="http://proxy_service:8080",
+        api_key_env="MY_CUSTOM_KEY",
+    )
+    path = _write_profiles(tmp_path, _payload(entry, default_profile=entry["id"]))
+    loaded = load_profiles(Settings(LLM_PROFILES_PATH=path))
+    assert loaded.profiles[0].base_url == "https://llm_gateway.internal/v1"
+    assert loaded.profiles[0].proxy_url == "http://proxy_service:8080"
+    assert loaded.profiles[0].available is True
+
+
 def test_extra_body_secret_marker_keys_rejected_without_leaking(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
