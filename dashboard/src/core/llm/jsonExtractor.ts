@@ -163,7 +163,7 @@ export function validateExtractedJson(
   if (schema) {
     const validation = schema.safeParse(parsed);
     if (!validation.success) {
-      const firstError = validation.error.errors[0];
+      const firstError = validation.error.issues[0];
       const errorPath = firstError.path.length > 0 ? firstError.path.join(".") : "root";
       const errorMsg = firstError.message || "Validation failed";
       return { success: false, error: `${errorPath}: ${errorMsg}` };

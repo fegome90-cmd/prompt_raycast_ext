@@ -466,7 +466,7 @@ function buildRepairPrompt(args: {
  * Format: path: expected X, received Y
  */
 function summarizeZodError(error: z.ZodError): string {
-  const issues = error.errors.slice(0, 3); // Max 3 issues
+  const issues = error.issues.slice(0, 3); // Max 3 issues
 
   const summary = issues
     .map((issue) => {
@@ -490,9 +490,9 @@ function getSchemaFields(schema: z.ZodType): string {
     const jsonSchema: Record<string, unknown> = {};
 
     // Try to extract basic structure from common Zod types
-    if ("shape" in schema && typeof schema.shape === "function") {
+    if (schema instanceof z.ZodObject) {
       // For ZodObject
-      const shape = schema.shape();
+      const shape = schema.shape;
       for (const [key, field] of Object.entries(shape)) {
         let typeDesc = "unknown";
 
@@ -506,7 +506,8 @@ function getSchemaFields(schema: z.ZodType): string {
               : field.element instanceof z.ZodNumber
               ? "number"
               : "unknown";
-          typeDesc = `array of ${innerType} (max items: ${field._def.maxLength ?? "unlimited"})`;
+          const { maxItems } = z.toJSONSchema(field);
+          typeDesc = `array of ${innerType} (max items: ${typeof maxItems === "number" ? maxItems : "unlimited"})`;
         } else if (field instanceof z.ZodOptional) {
           const inner = field.unwrap();
           if (inner instanceof z.ZodString) typeDesc = "string (optional)";
