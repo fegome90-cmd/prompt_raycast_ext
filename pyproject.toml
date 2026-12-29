@@ -3,7 +3,7 @@ name = "raycast-dspy-backend"
 version = "0.1.0"
 description = "DSPy backend for Raycast prompt improver"
 readme = "docs/backend/README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.15"
 dependencies = [
   "aiosqlite>=0.19.0",
   "dspy-ai>=3.0.0",
