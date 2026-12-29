@@ -24,7 +24,7 @@ fi
 # 1. Verify .env configuration
 echo ""
 echo "1️⃣  Checking .env configuration..."
-if grep -q "LLM_PROVIDER=deepseek" .env; then
+if grep -q '^LLM_PROVIDER=deepseek$' .env; then
     echo -e "${GREEN}✓${NC} LLM_PROVIDER=deepseek"
 else
     echo -e "${RED}✗${NC} LLM_PROVIDER not set to deepseek"
@@ -32,7 +32,7 @@ else
     exit 1
 fi
 
-if grep -q "DEEPSEEK_API_KEY=sk-" .env; then
+if grep -q '^DEEPSEEK_API_KEY=sk-' .env; then
     echo -e "${GREEN}✓${NC} DEEPSEEK_API_KEY is set"
 else
     echo -e "${RED}✗${NC} DEEPSEEK_API_KEY not found or invalid"
@@ -41,7 +41,7 @@ else
 fi
 
 # Check if user still has placeholder key
-if grep -q "DEEPSEEK_API_KEY=sk-your-api-key-here" .env; then
+if grep -q '^DEEPSEEK_API_KEY=sk-your-api-key-here$' .env; then
     echo -e "${RED}✗${NC} DEEPSEEK_API_KEY is still placeholder"
     echo "   Please replace 'sk-your-api-key-here' with your actual API key"
     echo "   Get your key from: https://platform.deepseek.com/"
@@ -51,10 +51,12 @@ fi
 # 2. Test DeepSeek API connectivity
 echo ""
 echo "2️⃣  Testing DeepSeek API connectivity..."
-API_KEY=$(grep "DEEPSEEK_API_KEY" .env | cut -d'=' -f2)
+API_KEY=$(grep -m1 '^DEEPSEEK_API_KEY=' .env | cut -d'=' -f2- | tr -d '\r')
 
-response=$(curl -s https://api.deepseek.com/v1/models \
-  -H "Authorization: Bearer $API_KEY")
+response=$(curl -s -K - https://api.deepseek.com/v1/models <<CURL_CONFIG
+header = "Authorization: Bearer ${API_KEY}"
+CURL_CONFIG
+)
 
 if echo "$response" | grep -q "deepseek-chat"; then
     echo -e "${GREEN}✓${NC} DeepSeek API is accessible"
@@ -84,18 +86,26 @@ fi
 # 4. Test backend startup
 echo ""
 echo "4️⃣  Testing backend startup (timed 10s)..."
-timeout 10s python main.py &
+API_PORT="${API_PORT:-8001}"
+HEALTH_URL="http://127.0.0.1:${API_PORT:-8001}/health"
+timeout 10s .venv/bin/python -m api.launcher &
 BACKEND_PID=$!
 
-# Wait for startup
-sleep 5
+# Poll health endpoint until ready
+health_info=""
+for _ in $(seq 1 10); do
+    health_info=$(curl -s "$HEALTH_URL" 2>/dev/null || true)
+    if echo "$health_info" | grep -q "healthy"; then
+        break
+    fi
+    sleep 1
+done
 
 # Check health endpoint
-if curl -s http://localhost:8000/health | grep -q "healthy"; then
+if echo "$health_info" | grep -q "healthy"; then
     echo -e "${GREEN}✓${NC} Backend is healthy"
 
     # Show provider info
-    health_info=$(curl -s http://localhost:8000/health)
     provider=$(echo "$health_info" | grep -o '"provider":"[^"]*"' | cut -d'"' -f4)
     model=$(echo "$health_info" | grep -o '"model":"[^"]*"' | cut -d'"' -f4)
     echo "   Provider: $provider"
@@ -114,6 +124,6 @@ echo -e "${GREEN}================================${NC}"
 echo -e "${GREEN}✓ All tests passed!${NC}"
 echo ""
 echo "Next steps:"
-echo "  1. Start backend: python main.py"
+echo "  1. Start backend: .venv/bin/python -m api.launcher"
 echo "  2. Run variability test: cd dashboard && npx tsx scripts/tests/test-variability.ts 10 specific"
 echo "  3. Compare results with CRT-03 baseline"

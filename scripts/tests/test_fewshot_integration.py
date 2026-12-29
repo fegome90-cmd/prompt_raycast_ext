@@ -152,13 +152,14 @@ class TestFewshotOptimizer:
             settings = container.get(Settings)
 
             # Try to configure DSPy with available LM
-            if settings.LLM_PROVIDER == "anthropic" and settings.ANTHROPIC_API_KEY:
+            anthropic_key = settings.get_secret("ANTHROPIC_API_KEY")
+            if settings.LLM_PROVIDER == "anthropic" and anthropic_key:
                 from hemdov.infrastructure.adapters.litellm_dspy_adapter_prompt import (
                     create_anthropic_adapter,
                 )
                 lm = create_anthropic_adapter(
                     model=settings.LLM_MODEL,
-                    api_key=settings.ANTHROPIC_API_KEY,
+                    api_key=anthropic_key,
                     temperature=0.0,
                 )
                 dspy.configure(lm=lm)

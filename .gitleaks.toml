@@ -1,0 +1,39 @@
+title = "Prompt Renderer Local Gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "deepseek-api-key"
+description = "DeepSeek API key"
+regex = '''(?i)\bsk-[a-f0-9]{32}\b'''
+
+[[rules]]
+id = "langsmith-api-key"
+description = "LangSmith API key"
+regex = '''\blsv2_[A-Za-z0-9_-]{20,}'''
+
+# Allowlist 1: runtime/cache paths only (never whole docs/ or tests/)
+[[allowlists]]
+description = "Ignored runtime and cache paths"
+paths = [
+  '''^\.env$''',
+  '''^\.env\.backup\.''',
+  '''^\.venv/''',
+  '''^venv/''',
+  '''^dashboard/node_modules/''',
+  '''^graphify-out/cache/stat-index\.json$''',
+]
+
+# Allowlist 2: exact synthetic placeholder values only (matched against secret)
+[[allowlists]]
+description = "Synthetic placeholder values"
+regexTarget = "secret"
+regexes = [
+  '''^abc123def456$''',
+  '''^sk-tu-api-key-aqui$''',
+  '''^sk-your-api-key-here$''',
+  '''^sk-x{10,}$''',
+  '''^lsv2_test_key$''',
+  '''^lsv2_env_key$''',
+]

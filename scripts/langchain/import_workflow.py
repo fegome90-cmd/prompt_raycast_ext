@@ -18,12 +18,11 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-# Load environment variables from .env FIRST
-from dotenv import load_dotenv
+# Read .env values without mutating the global environment.
+from dotenv import dotenv_values
 
 # Look for .env in project root (3 levels up from scripts/langchain/)
 project_root = Path(__file__).parent.parent.parent
-load_dotenv(project_root / ".env")
 
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent))
@@ -331,7 +330,10 @@ class ImportWorkflow:
         # Fetch prompts
         print("\n🌐 Fetching prompts from LangChain Hub...")
         try:
-            fetcher = LangChainHubFetcher()
+            env_file = self.base_path / ".env"
+            env_values = dotenv_values(env_file) if env_file.is_file() else {}
+            api_key = env_values.get("LANGSMITH_API_KEY") or env_values.get("LANGCHAIN_API_KEY")
+            fetcher = LangChainHubFetcher(api_key=api_key)
             converter = FormatConverter()
             fetched = fetcher.fetch_by_handles(handles)
 

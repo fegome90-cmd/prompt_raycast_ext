@@ -1,5 +1,26 @@
 #!/bin/bash
-# Script para configurar HF CLI con token
+# Script para configurar Hugging Face CLI con login interactivo seguro
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+HF_BIN="$REPO_ROOT/.venv/bin/hf"
+if [ ! -x "$HF_BIN" ]; then
+    if command -v hf >/dev/null 2>&1; then
+        HF_BIN="$(command -v hf)"
+    else
+        echo "❌ Error: Hugging Face CLI (hf) no encontrado en .venv/bin/hf ni en PATH" >&2
+        echo "   Instala las dependencias con: uv sync --all-extras" >&2
+        exit 1
+    fi
+fi
+
+if [ ! -t 0 ]; then
+    echo "❌ Error: Se requiere una terminal interactiva (TTY) para el login de Hugging Face." >&2
+    echo "   Ejecuta este script directamente desde una terminal." >&2
+    exit 1
+fi
 
 echo "🔑 Configurando Hugging Face CLI..."
 echo ""
@@ -9,23 +30,15 @@ echo "1. Ve a: https://huggingface.co/settings/tokens"
 echo "2. Crea un nuevo token (o usa uno existente)"
 echo "3. Copia el token"
 echo ""
-read -p "Pega tu token HF aquí: " HF_TOKEN
-
-if [ -z "$HF_TOKEN" ]; then
-    echo "❌ Error: Token vacío"
-    exit 1
-fi
-
+echo "El login interactivo se abrirá a continuación. Pega tu token cuando se solicite."
 echo ""
-echo "🔐 Guardando token..."
-huggingface-cli login --token "$HF_TOKEN"
 
-if [ $? -eq 0 ]; then
-    echo "✅ Login exitoso. Token guardado en ~/.huggingface/token"
+if "$HF_BIN" auth login; then
+    echo "✅ Login exitoso."
     echo ""
     echo "📦 Ya puedes descargar el modelo con:"
-    echo "   huggingface-cli download cradermacher/Novaeus-Promptist-7B-Instruct-v1-GUF-Q5_K_M-28c9ae58de5f54.4GB"
+    echo "   .venv/bin/hf download mradermacher/Novaeus-Promptist-7B-Instruct-i1-GGUF"
 else
-    echo "❌ Error en login. Verifica el token."
+    echo "❌ Error en login. Verifica el token." >&2
     exit 1
 fi

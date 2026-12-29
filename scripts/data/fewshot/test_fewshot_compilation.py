@@ -83,7 +83,7 @@ def setup_dspy():
     settings = container.get(Settings)
     lm = create_deepseek_adapter(
         model=settings.LLM_MODEL,
-        api_key=settings.DEEPSEEK_API_KEY,
+        api_key=settings.get_secret("DEEPSEEK_API_KEY"),
         temperature=0.0,
     )
     dspy.configure(lm=lm)
