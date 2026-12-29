@@ -1,5 +1,5 @@
 import { defineConfig } from "vitest/config";
-import path from "path";
+import { fileURLToPath } from "node:url";
 
 export default defineConfig({
   test: {
@@ -30,7 +30,7 @@ export default defineConfig({
   resolve: {
     conditions: ["node"],
     alias: {
-      "@raycast/api": path.resolve(__dirname, "__mocks__/@raycast/api.ts"),
+      "@raycast/api": fileURLToPath(new URL("./__mocks__/@raycast/api.ts", import.meta.url)),
     },
   },
 });
