@@ -842,6 +842,19 @@ def test_litellm_adapter_injects_api_key_only_at_call_time(
     assert "api_key" not in adapter.default_params
 
 
+def _require_litellm_exception(name: str) -> type[Exception]:
+    exc_type: object = getattr(litellm.exceptions, name)
+    assert isinstance(exc_type, type) and issubclass(exc_type, Exception)
+    return exc_type
+
+
+def _instantiate_litellm_exception(name: str, **kwargs: Any) -> Exception:
+    exc_type: Any = _require_litellm_exception(name)
+    instance: object = exc_type(**kwargs)
+    assert isinstance(instance, Exception)
+    return instance
+
+
 def _make_litellm_exception(kind: str, secret: str) -> BaseException:
     if kind == "authentication":
         return openai.AuthenticationError(
@@ -867,17 +880,20 @@ def _make_litellm_exception(kind: str, secret: str) -> BaseException:
             guardrail_name="guard", message=f"guardrail {secret}"
         )
     if kind == "legacy_guardrail":
-        return litellm.exceptions.GuardrailInterventionNormalStringError(
-            message=f"guardrail {secret}"
+        return _instantiate_litellm_exception(
+            "GuardrailInterventionNormalStringError",
+            message=f"guardrail {secret}",
         )
     if kind == "modify_response":
-        return litellm.exceptions.ModifyResponseException(
+        return _instantiate_litellm_exception(
+            "ModifyResponseException",
             message=f"modify response {secret}",
             model="test/synthetic-model",
             request_data={"model": "test/synthetic-model"},
         )
     if kind == "sensitive_data_route":
-        return litellm.exceptions.SensitiveDataRouteException(
+        return _instantiate_litellm_exception(
+            "SensitiveDataRouteException",
             route_to_model="test/private-model",
             session_id="synthetic-session",
             guardrail_name=f"guard {secret}",
@@ -923,8 +939,8 @@ def test_litellm_1_101_3_direct_exception_inventory() -> None:
         litellm.exceptions.BudgetExceededError,
         litellm.exceptions.GuardrailRaisedException,
         litellm.exceptions.BlockedPiiEntityError,
-        litellm.exceptions.ModifyResponseException,
-        litellm.exceptions.SensitiveDataRouteException,
+        _require_litellm_exception("ModifyResponseException"),
+        _require_litellm_exception("SensitiveDataRouteException"),
     }
     assert _litellm_direct_exception_classes() == expected
     assert expected <= set(_exception_types())
