@@ -9,18 +9,28 @@ Tests cover:
 - Basic functionality
 """
 
+from collections.abc import Iterator
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
 
 from api.main import app
+from api.rate_limiter import limiter
 from hemdov.domain.entities.prompt_history import PromptHistory
-
 
 client = TestClient(app)
 
 
 # === FIXTURES ===
+
+@pytest.fixture(autouse=True)
+def reset_rate_limiter() -> Iterator[None]:
+    """Reset shared rate limiter state around every test."""
+    limiter.reset()
+    yield
+    limiter.reset()
 
 @pytest.fixture
 def sample_prompt():
@@ -280,31 +290,47 @@ class TestFilters:
 class TestRateLimiting:
     """Test rate limiting on history endpoints."""
 
-    def test_rate_limiter_module_exists(self):
-        """Rate limiter module should be importable."""
-        from api.rate_limiter import limiter
-        assert limiter is not None
-
-    def test_rate_limit_decorator_on_list_endpoint(self, mock_repo):
-        """List endpoint should have rate limit decorator."""
-        import api.prompt_history_api as api_module
-        # Check that the route handler exists
-        assert hasattr(api_module, 'list_prompts')
-
-    def test_rate_limit_decorator_on_search_endpoint(self, mock_repo):
-        """Search endpoint should have rate limit decorator."""
-        import api.prompt_history_api as api_module
-        assert hasattr(api_module, 'search_prompts')
-
-    def test_rate_limit_decorator_on_stats_endpoint(self, mock_repo):
-        """Stats endpoint should have rate limit decorator."""
-        import api.prompt_history_api as api_module
-        assert hasattr(api_module, 'get_stats')
-
-    def test_multiple_requests_within_limit(self, mock_repo):
-        """Multiple requests within rate limit should succeed."""
+    def test_list_endpoint_enforces_60_per_minute(self, mock_repo: Any) -> None:
+        """List endpoint allows 60 requests then returns the exact 429 JSON."""
         with patch('api.prompt_history_api._get_repo', return_value=mock_repo):
-            # Make 10 requests - should all succeed (limit is 60/minute)
-            for _ in range(10):
+            for _ in range(60):
                 response = client.get("/api/v1/history/")
                 assert response.status_code == 200
+
+            response = client.get("/api/v1/history/")
+
+        assert response.status_code == 429
+        assert response.json() == {
+            "detail": "Rate limit exceeded. Please try again later.",
+            "error_code": "rate_limit_exceeded",
+        }
+
+    def test_search_endpoint_enforces_60_per_minute(self, mock_repo: Any) -> None:
+        """Search endpoint allows 60 requests then returns the exact 429 JSON."""
+        with patch('api.prompt_history_api._get_repo', return_value=mock_repo):
+            for _ in range(60):
+                response = client.get("/api/v1/history/search?q=test")
+                assert response.status_code == 200
+
+            response = client.get("/api/v1/history/search?q=test")
+
+        assert response.status_code == 429
+        assert response.json() == {
+            "detail": "Rate limit exceeded. Please try again later.",
+            "error_code": "rate_limit_exceeded",
+        }
+
+    def test_stats_endpoint_enforces_60_per_minute(self, mock_repo: Any) -> None:
+        """Stats endpoint allows 60 requests then returns the exact 429 JSON."""
+        with patch('api.prompt_history_api._get_repo', return_value=mock_repo):
+            for _ in range(60):
+                response = client.get("/api/v1/history/stats")
+                assert response.status_code == 200
+
+            response = client.get("/api/v1/history/stats")
+
+        assert response.status_code == 429
+        assert response.json() == {
+            "detail": "Rate limit exceeded. Please try again later.",
+            "error_code": "rate_limit_exceeded",
+        }
