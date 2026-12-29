@@ -3,7 +3,7 @@
 - **Date:** 2026-12-29
 - **Repository baseline:** `main @ 351ab7b4d22d817db035998dae08b94c73111538`
 - **Certified v6 spec baseline:** Certified APPROVED by Codex Astra 6.3 High on `f5fc25690c787f42f56b308f26375f5b43668ed6` (SHA-256 `92363a4a63d0023e96370ee06c05db4d4f535511d8962757f553fe9a8afa07b3`); lockfile baseline rebased to `351ab7b4d22d817db035998dae08b94c73111538` (PR `#31`) per user approval.
-- **Parent roadmap anchor:** [2026-12-29-hexagonal-llm-decoupling-and-legacy-hardening.md](file:///Users/felipe_gonzalez/Developer/raycast_ext/docs/plans/2026-12-29-hexagonal-llm-decoupling-and-legacy-hardening.md) (§2, §6 Phase 2 Anchor, §7.2)
+- **Parent roadmap anchor:** [2026-12-29-hexagonal-llm-decoupling-and-legacy-hardening.md](2026-12-29-hexagonal-llm-decoupling-and-legacy-hardening.md) (§2, §6 Phase 2 Anchor, §7.2)
 - **Status:** Draft v6 — Remediated After Codex Astra 6.3 High v5 Audit (2 Final Minors: Configurable Frontend Fetch-Timeout Wording & Explicit Delayed-Cleanup Test Timeout); Pending Final Certification
 - **Execution authorization scope:** **Phase 2 ONLY.** Default `EXECUTION_ENGINE` stays `"dspy"`. No `.env`, default provider, or live runtime routing change happens in Phase 2 (`AGENTS.md:41-45`). Phases 3 and 4 remain separate future plans.
 
@@ -817,7 +817,7 @@ Secret resolution & deterministic availability rule (`load_profiles(settings)` i
 
 ```bash
 set -euo pipefail
-cd /Users/felipe_gonzalez/Developer/raycast_ext
+cd "$(git rev-parse --show-toplevel)"
 
 # 1. Dependency lockfile hygiene (strict — no || true; confirm litellm/openai/pydantic-settings unchanged vs immutable baseline 351ab7b4d22d817db035998dae08b94c73111538)
 uv lock --check

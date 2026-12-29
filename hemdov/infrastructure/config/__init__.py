@@ -69,9 +69,13 @@ class Settings(BaseSettings):
     EXECUTION_ENGINE: Literal["dspy", "direct"] = "dspy"
     LLM_PROFILES_PATH: str | None = None
     LLM_DEFAULT_PROFILE: str | None = None
-    PERSISTENCE_TIMEOUT_SECONDS: float = Field(default=2.0, gt=0.0)
+    PERSISTENCE_TIMEOUT_SECONDS: float = Field(
+        default=2.0, gt=0.0, allow_inf_nan=False
+    )
     INFERENCE_BREAKER_MAX_FAILURES: int = Field(default=5, ge=1)
-    INFERENCE_BREAKER_COOLDOWN_SECONDS: float = Field(default=60.0, gt=0.0)
+    INFERENCE_BREAKER_COOLDOWN_SECONDS: float = Field(
+        default=60.0, gt=0.0, allow_inf_nan=False
+    )
 
     # API Settings
     API_HOST: str = "127.0.0.1"

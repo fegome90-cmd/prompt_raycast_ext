@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -12,6 +14,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
+import httpx
+import idna
 from dotenv import dotenv_values
 from pydantic import (
     BaseModel,
@@ -213,6 +217,23 @@ def _validate_profile_id(profile_id: str) -> None:
         raise ProfileConfigError("Profile id must match ^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
+def _validate_hostname_idna(
+    hostname: str, *, profile_id: str, field_name: str
+) -> None:
+    try:
+        ipaddress.ip_address(hostname)
+        return
+    except ValueError:
+        pass
+    try:
+        encoded = idna.encode(hostname.lower())
+        idna.decode(encoded)
+    except (idna.IDNAError, ValueError, UnicodeError):
+        raise ProfileConfigError(
+            f"Profile {profile_id!r}: invalid {field_name}"
+        ) from None
+
+
 def _validate_base_url(base_url: str, *, profile_id: str) -> tuple[SplitResult, str]:
     if (
         not isinstance(base_url, str)
@@ -228,6 +249,10 @@ def _validate_base_url(base_url: str, *, profile_id: str) -> tuple[SplitResult, 
     try:
         parsed = urlsplit(base_url)
     except ValueError:
+        raise ProfileConfigError(f"Profile {profile_id!r}: invalid base_url") from None
+    try:
+        _ = httpx.URL(base_url).host
+    except (httpx.InvalidURL, ValueError, UnicodeError):
         raise ProfileConfigError(f"Profile {profile_id!r}: invalid base_url") from None
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ProfileConfigError(
@@ -253,6 +278,7 @@ def _validate_base_url(base_url: str, *, profile_id: str) -> tuple[SplitResult, 
             f"Profile {profile_id!r}: invalid base_url port"
         )
     normalized_host = hostname.lower()
+    _validate_hostname_idna(hostname, profile_id=profile_id, field_name="base_url")
     if parsed.scheme == "http" and normalized_host not in LOOPBACK_HOSTS:
         raise ProfileConfigError(
             f"Profile {profile_id!r}: http base_url is only allowed for loopback hosts"
@@ -273,6 +299,10 @@ def _validate_proxy_url(proxy_url: str | None, *, profile_id: str) -> None:
     try:
         parsed = urlsplit(proxy_url)
     except ValueError:
+        raise ProfileConfigError(f"Profile {profile_id!r}: invalid proxy_url") from None
+    try:
+        _ = httpx.URL(proxy_url).host
+    except (httpx.InvalidURL, ValueError, UnicodeError):
         raise ProfileConfigError(f"Profile {profile_id!r}: invalid proxy_url") from None
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ProfileConfigError(
@@ -296,6 +326,9 @@ def _validate_proxy_url(proxy_url: str | None, *, profile_id: str) -> None:
         raise ProfileConfigError(
             f"Profile {profile_id!r}: invalid proxy_url port"
         )
+    _validate_hostname_idna(
+        parsed.hostname, profile_id=profile_id, field_name="proxy_url"
+    )
 
 
 def _scan_extra_body_value(
@@ -304,10 +337,17 @@ def _scan_extra_body_value(
     profile_id: str,
     path: str,
 ) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ProfileConfigError(
+            f"Profile {profile_id!r}: extra_body contains non-finite number at {path}"
+        )
     if isinstance(value, Mapping):
         for key, item in value.items():
             key_text = str(key)
-            if key_text.lower() in _SECRET_KEY_NAMES:
+            key_lower = key_text.lower()
+            if key_lower in _SECRET_KEY_NAMES or any(
+                marker in key_lower for marker in _SECRET_MARKERS
+            ):
                 raise ProfileConfigError(
                     f"Profile {profile_id!r}: extra_body contains disallowed "
                     f"secret key at {path}"
@@ -411,6 +451,8 @@ def _is_locally_valid_secret(value: str, *, strict_deepseek_policy: bool) -> boo
     if not value or not value.strip():
         return False
     if any(ch.isspace() for ch in value):
+        return False
+    if not all(0x21 <= ord(ch) <= 0x7E for ch in value):
         return False
     return not (strict_deepseek_policy and not value.startswith("sk-"))
 

@@ -7,6 +7,7 @@ probe_in_flight, generation)`` entry guarded by an ``asyncio.Lock``.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -43,8 +44,8 @@ class KeyedCircuitBreaker:
             cooldown_seconds, (int, float)
         ):
             raise ValueError("cooldown_seconds must be a number")
-        if float(cooldown_seconds) <= 0.0:
-            raise ValueError("cooldown_seconds must be > 0")
+        if not math.isfinite(float(cooldown_seconds)) or float(cooldown_seconds) <= 0.0:
+            raise ValueError("cooldown_seconds must be a finite number > 0")
         self._max_failures = max_failures
         self._cooldown_seconds = float(cooldown_seconds)
         self._clock = clock

@@ -1114,6 +1114,56 @@ async def test_deadline_crossed_during_history_construction_skips_try_acquire(
 
 
 @pytest.mark.asyncio
+async def test_cancellation_at_persistence_admission_boundary_releases_probe(
+    monkeypatch,
+):
+    repo = FakeRepository()
+    getter = RepositoryGetter(repo)
+    p_breaker = FakeCircuitBreaker(admissions=[_probe_admission(generation=21)])
+    h = _build_use_case(
+        persistence_breaker=p_breaker,
+        repository=repo,
+        getter=getter,
+    )
+
+    real_create_task = asyncio.create_task
+    created_tasks = []
+    outer_ref = {}
+
+    def tracking_create_task(coro, *args, **kwargs):
+        task = real_create_task(coro, *args, **kwargs)
+        created_tasks.append(task)
+
+        def _cancel_outer(_done_task):
+            outer = outer_ref.get("task")
+            if outer is not None and not outer.done():
+                outer.cancel()
+
+        task.add_done_callback(_cancel_outer)
+        return task
+
+    monkeypatch.setattr(
+        use_case_module.asyncio, "create_task", tracking_create_task
+    )
+
+    outer_task = real_create_task(
+        h.use_case.execute(ImprovePromptCommand(idea="valid idea"))
+    )
+    outer_ref["task"] = outer_task
+
+    with pytest.raises(asyncio.CancelledError):
+        await outer_task
+
+    assert len(created_tasks) == 1
+    assert p_breaker.acquire_calls == [PERSISTENCE_BREAKER_KEY]
+    assert p_breaker.release_calls == [(PERSISTENCE_BREAKER_KEY, 21)]
+    assert p_breaker.failure_calls == []
+    assert p_breaker.success_calls == []
+    assert getter.calls == 0
+    assert repo.save_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_deadline_exceeded_after_admission_skips_getter_and_releases_probe(
     monkeypatch, caplog
 ):

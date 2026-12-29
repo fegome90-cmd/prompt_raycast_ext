@@ -40,6 +40,7 @@ ENV_KEYS_TO_CLEAR = (
     "GEMINI_API_KEY",
     "MY_CUSTOM_KEY",
     "OLLAMA_KEY",
+    "EXECUTION_ENGINE",
 )
 
 
@@ -134,9 +135,15 @@ def test_settings_direct_engine_defaults_and_validation() -> None:
         {"EXECUTION_ENGINE": "invalid"},
         {"PERSISTENCE_TIMEOUT_SECONDS": 0.0},
         {"PERSISTENCE_TIMEOUT_SECONDS": -1.0},
+        {"PERSISTENCE_TIMEOUT_SECONDS": float("inf")},
+        {"PERSISTENCE_TIMEOUT_SECONDS": float("-inf")},
+        {"PERSISTENCE_TIMEOUT_SECONDS": float("nan")},
         {"INFERENCE_BREAKER_MAX_FAILURES": 0},
         {"INFERENCE_BREAKER_COOLDOWN_SECONDS": 0.0},
         {"INFERENCE_BREAKER_COOLDOWN_SECONDS": -5.0},
+        {"INFERENCE_BREAKER_COOLDOWN_SECONDS": float("inf")},
+        {"INFERENCE_BREAKER_COOLDOWN_SECONDS": float("-inf")},
+        {"INFERENCE_BREAKER_COOLDOWN_SECONDS": float("nan")},
     ):
         with pytest.raises(ValidationError):
             Settings(**invalid)
@@ -498,6 +505,174 @@ def test_settings_default_profile_overrides_omitted_or_null_file_default(
             Settings(LLM_PROFILES_PATH=path, LLM_DEFAULT_PROFILE="local-vllm")
         )
         assert loaded.default_profile_id == "local-vllm"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost:8080/v1\u0000",
+        "https://xn--invalid-.example.com/v1",
+        "https://example.xn--invalid-.com/v1",
+        "https://" + "a" * 64 + ".example.com/v1",
+    ],
+    ids=[
+        "non-printable-ascii",
+        "invalid-punycode",
+        "noninitial-invalid-punycode",
+        "overlong-label",
+    ],
+)
+def test_httpx_incompatible_base_url_rejected_without_leaking(
+    tmp_path: Path, url: str
+) -> None:
+    entry = _loopback_entry(
+        id="bad-base-url",
+        base_url=url,
+        api_key_env="MY_CUSTOM_KEY",
+    )
+    path = _write_profiles(tmp_path, _payload(entry, default_profile=entry["id"]))
+    with pytest.raises(ProfileConfigError, match="invalid base_url") as exc_info:
+        load_profiles(Settings(LLM_PROFILES_PATH=path))
+    assert url not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost:8080/v1\u0000",
+        "https://xn--invalid-.example.com/v1",
+        "https://example.xn--invalid-.com/v1",
+        "https://" + "a" * 64 + ".example.com/v1",
+    ],
+    ids=[
+        "non-printable-ascii",
+        "invalid-punycode",
+        "noninitial-invalid-punycode",
+        "overlong-label",
+    ],
+)
+def test_httpx_incompatible_proxy_url_rejected_without_leaking(
+    tmp_path: Path, url: str
+) -> None:
+    entry = _loopback_entry(id="bad-proxy-url", proxy_url=url)
+    path = _write_profiles(tmp_path, _payload(entry, default_profile=entry["id"]))
+    with pytest.raises(ProfileConfigError, match="invalid proxy_url") as exc_info:
+        load_profiles(Settings(LLM_PROFILES_PATH=path))
+    assert url not in str(exc_info.value)
+
+
+def test_valid_idna2008_punycode_and_ipv6_loopback_urls_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MY_CUSTOM_KEY", "sk-" + "synthetic-idna-key")
+    punycode_url = "https://xn--fa-hia.de/v1"
+    entry = _loopback_entry(
+        id="idna-valid",
+        base_url=punycode_url,
+        proxy_url=punycode_url,
+        api_key_env="MY_CUSTOM_KEY",
+    )
+    path = _write_profiles(tmp_path, _payload(entry, default_profile=entry["id"]))
+    loaded = load_profiles(Settings(LLM_PROFILES_PATH=path))
+    assert loaded.profiles[0].base_url == punycode_url
+    assert loaded.profiles[0].proxy_url == punycode_url
+    assert loaded.profiles[0].available is True
+
+    ipv6_entry = _loopback_entry(
+        id="ipv6-loopback",
+        base_url="http://[::1]:8080/v1",
+        proxy_url="http://[::1]:8080/v1",
+    )
+    ipv6_path = _write_profiles(
+        tmp_path, _payload(ipv6_entry, default_profile=ipv6_entry["id"])
+    )
+    ipv6_loaded = load_profiles(Settings(LLM_PROFILES_PATH=ipv6_path))
+    assert ipv6_loaded.profiles[0].base_url == "http://[::1]:8080/v1"
+    assert ipv6_loaded.profiles[0].proxy_url == "http://[::1]:8080/v1"
+    assert ipv6_loaded.profiles[0].available is True
+
+
+def test_extra_body_secret_marker_keys_rejected_without_leaking(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    secret_key = "sk-" + "synthetic"
+    for index, extra_body in enumerate(
+        (
+            {secret_key: secret_key},
+            {"nested": {secret_key: "synthetic-value"}},
+        )
+    ):
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        entry = _loopback_entry(
+            id=f"secret-key-{index}",
+            extra_body=extra_body,
+        )
+        path = _write_profiles(
+            tmp_path,
+            _payload(entry, default_profile=entry["id"]),
+        )
+        with pytest.raises(ProfileConfigError) as exc_info:
+            load_profiles(Settings(LLM_PROFILES_PATH=path))
+        assert secret_key not in str(exc_info.value)
+        assert secret_key not in caplog.text
+
+
+@pytest.mark.parametrize("token", ["1e400", "-1e400"])
+def test_extra_body_non_finite_numbers_rejected_recursively(
+    tmp_path: Path, token: str
+) -> None:
+    sentinel = "__NONFINITE__"
+    bodies = [
+        {"limit": sentinel},
+        {"nested": {"limit": sentinel}},
+        {"values": [0, sentinel]},
+    ]
+    for index, extra_body in enumerate(bodies):
+        entry = _loopback_entry(
+            id=f"non-finite-{index}",
+            extra_body=extra_body,
+        )
+        raw = json.dumps(_payload(entry, default_profile=entry["id"]))
+        raw = raw.replace(f'"{sentinel}"', token)
+        path = tmp_path / f"non-finite-{index}.json"
+        path.write_text(raw, encoding="utf-8")
+        with pytest.raises(ProfileConfigError, match="non-finite number"):
+            load_profiles(Settings(LLM_PROFILES_PATH=str(path)))
+
+
+def test_extra_body_large_finite_integer_allowed(tmp_path: Path) -> None:
+    large_int = 10**309
+    entry = _loopback_entry(
+        id="large-int",
+        extra_body={"seed": large_int},
+    )
+    path = _write_profiles(tmp_path, _payload(entry, default_profile=entry["id"]))
+    loaded = load_profiles(Settings(LLM_PROFILES_PATH=str(path)))
+    assert loaded.profiles[0].extra_body["seed"] == large_int
+
+
+def test_non_ascii_credential_rejected_as_malformed_without_leaking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "synthetic-\u2603"
+    monkeypatch.setenv("MY_CUSTOM_KEY", secret)
+    entry = _loopback_entry(
+        id="gateway-profile",
+        provider="openrouter",
+        base_url="https://gateway.example/v1",
+        api_key_env="MY_CUSTOM_KEY",
+    )
+    path = _write_profiles(tmp_path, _payload(entry, default_profile=entry["id"]))
+    caplog.set_level(logging.WARNING)
+    loaded = load_profiles(Settings(LLM_PROFILES_PATH=path))
+    profile = loaded.profiles[0]
+    assert profile.available is False
+    assert profile.api_key is None
+    assert "reason=malformed_secret" in caplog.text
+    assert secret not in caplog.text
 
 
 @pytest.mark.parametrize(

@@ -295,6 +295,9 @@ def test_constructor_validation() -> None:
         {"max_failures": True, "cooldown_seconds": 1.0},
         {"max_failures": 1, "cooldown_seconds": 0.0},
         {"max_failures": 1, "cooldown_seconds": -1.0},
+        {"max_failures": 1, "cooldown_seconds": float("inf")},
+        {"max_failures": 1, "cooldown_seconds": float("-inf")},
+        {"max_failures": 1, "cooldown_seconds": float("nan")},
         {"max_failures": 1, "cooldown_seconds": True},
     ):
         with pytest.raises(ValueError):

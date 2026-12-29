@@ -132,6 +132,54 @@ class ImprovePromptUseCase:
         self._persistence_timeout_seconds = persistence_timeout_seconds
         self._sqlite_enabled = sqlite_enabled
 
+    async def _acquire_persistence_admission(
+        self, timeout: float
+    ) -> CircuitAdmission:
+        task = asyncio.create_task(
+            self._persistence_breaker.try_acquire(PERSISTENCE_BREAKER_KEY)
+        )
+        try:
+            done, _pending = await asyncio.wait({task}, timeout=timeout)
+        except asyncio.CancelledError:
+            if task.done() and not task.cancelled() and task.exception() is None:
+                result = task.result()
+                if result.allowed and result.is_probe:
+                    await self._persistence_breaker.release_probe(
+                        PERSISTENCE_BREAKER_KEY,
+                        generation=result.generation,
+                    )
+            else:
+                task.cancel()
+                results = await asyncio.gather(task, return_exceptions=True)
+                if (
+                    results
+                    and isinstance(results[0], CircuitAdmission)
+                    and results[0].allowed
+                    and results[0].is_probe
+                ):
+                    await self._persistence_breaker.release_probe(
+                        PERSISTENCE_BREAKER_KEY,
+                        generation=results[0].generation,
+                    )
+            raise
+
+        if not done:
+            task.cancel()
+            results = await asyncio.gather(task, return_exceptions=True)
+            if (
+                results
+                and isinstance(results[0], CircuitAdmission)
+                and results[0].allowed
+                and results[0].is_probe
+            ):
+                await self._persistence_breaker.release_probe(
+                    PERSISTENCE_BREAKER_KEY,
+                    generation=results[0].generation,
+                )
+            raise asyncio.TimeoutError from None
+
+        return task.result()
+
     async def execute(self, cmd: ImprovePromptCommand) -> ImprovePromptResult:
         """Run the direct engine pipeline for a single prompt-improvement request.
 
@@ -376,10 +424,7 @@ class ImprovePromptUseCase:
                             latency_ms,
                         )
                     else:
-                        p_admission = await asyncio.wait_for(
-                            self._persistence_breaker.try_acquire(
-                                PERSISTENCE_BREAKER_KEY
-                            ),
+                        p_admission = await self._acquire_persistence_admission(
                             timeout=min(
                                 self._persistence_timeout_seconds, remaining
                             ),
