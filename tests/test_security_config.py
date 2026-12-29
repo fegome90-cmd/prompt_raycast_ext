@@ -11,6 +11,7 @@ import subprocess
 import sys
 import traceback
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault("HEMDOV_DISABLE_DOTENV", "1")
@@ -654,12 +655,12 @@ def test_deepseek_adapter_isolates_ambient_openai_headers(
         requests.append(request)
         return _completion_response()
 
-    def strict_client_factory(**kwargs):
+    def strict_client_factory(**kwargs: Any) -> httpx.Client:
         assert kwargs["follow_redirects"] is False
         assert kwargs["trust_env"] is False
         return httpx.Client(transport=httpx.MockTransport(handler), **kwargs)
 
-    def non_strict_client_factory(**kwargs):
+    def non_strict_client_factory(**kwargs: Any) -> httpx.Client:
         return httpx.Client(transport=httpx.MockTransport(handler), **kwargs)
 
     with (
@@ -699,7 +700,7 @@ def test_deepseek_strict_transport_openai_error_is_sanitized() -> None:
         calls.append(request)
         raise openai.OpenAIError(f"transport leak {secret}")
 
-    def client_factory(**kwargs):
+    def client_factory(**kwargs: Any) -> httpx.Client:
         return httpx.Client(transport=httpx.MockTransport(handler), **kwargs)
 
     with patch.object(direct_deepseek, "DefaultHttpxClient", side_effect=client_factory):
@@ -740,7 +741,7 @@ def test_deepseek_non_strict_transport_openai_error_is_sanitized(
         calls.append(request)
         raise openai.OpenAIError(f"transport leak {secret}")
 
-    def client_factory(**kwargs):
+    def client_factory(**kwargs: Any) -> httpx.Client:
         return httpx.Client(transport=httpx.MockTransport(handler), **kwargs)
 
     monkeypatch.setattr(
@@ -903,7 +904,7 @@ def _litellm_direct_exception_classes() -> set[type[Exception]]:
         if isinstance(cls, type)
         and cls.__module__ == "litellm.exceptions"
         and issubclass(cls, Exception)
-        and Exception in cls.__bases__
+        and not issubclass(cls, openai.OpenAIError)
     }
 
 
