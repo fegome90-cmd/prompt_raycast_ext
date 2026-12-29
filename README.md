@@ -56,7 +56,7 @@
 
 ### Prerequisites
 
-- **Node.js** 18+ (for Raycast frontend)
+- **Node.js** 22.12+ LTS or 24+ (for Raycast frontend and Vitest 5 test runner; Node 18 reached EOL in April 2025)
 - **Python** 3.10+ (for DSPy backend)
 - **Ollama** (optional, for local models)
 - **API Keys** for cloud providers (see [Configuration](#configuration))

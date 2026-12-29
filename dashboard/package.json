@@ -202,15 +202,15 @@
   },
   "devDependencies": {
     "@raycast/eslint-config": "^2.1.1",
-    "@types/node": "18.18.4",
-    "@vitest/coverage-v8": "^1.6.0",
-    "@vitest/ui": "^1.6.0",
+    "@types/node": "^22.12.0",
+    "@vitest/coverage-v8": "^5.1.2",
+    "@vitest/ui": "^5.1.2",
     "eslint": "^9.0.0",
     "prettier": "^3.0.3",
     "sharp": "^0.34.5",
     "tsx": "^4.21.0",
     "typescript": "^5.2.2",
-    "vitest": "^1.6.0"
+    "vitest": "^5.1.2"
   },
   "scripts": {
     "setup": "./setup.sh",

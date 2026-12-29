@@ -9,7 +9,7 @@ describe("DSPy pipeline", () => {
 
   it("uses configured DSPy baseUrl when provided", async () => {
     const fetchMock = vi
-      .fn<Parameters<typeof fetch>, ReturnType<typeof fetch>>()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
