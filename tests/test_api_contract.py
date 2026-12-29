@@ -245,6 +245,54 @@ def test_wrong_content_type_is_custom_400_not_422() -> None:
     assert "valid dictionary or object" in detail
 
 
+def test_missing_content_type_is_custom_400_with_zero_execution_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pin FastAPI strict_content_type=True: missing Content-Type is rejected as custom 400."""
+    monkeypatch.setattr(settings, "EXECUTION_ENGINE", "dspy", raising=False)
+    monkeypatch.setattr(app.state, "execution_engine", "dspy")
+    monkeypatch.setattr(app.state, "legacy_available", True)
+
+    client = TestClient(app)
+    selector = _mock_selector()
+    get_selector = AsyncMock(return_value=selector)
+    with (
+        patch(
+            "api.prompt_improver_api.get_strategy_selector",
+            new=get_selector,
+        ),
+        patch(
+            "api.prompt_improver_api.get_repository",
+            new=AsyncMock(return_value=None),
+        ),
+    ):
+        payload = b'{"idea": "Valid idea", "context": "extra"}'
+        request = client.build_request(
+            "POST",
+            "/api/v1/improve-prompt",
+            content=payload,
+        )
+        request.headers.pop("content-type", None)
+        assert "content-type" not in request.headers
+
+        missing_ct = client.send(request)
+        assert get_selector.await_count == 0
+        assert selector.select.call_count == 0
+
+        with_ct = client.post(
+            "/api/v1/improve-prompt",
+            content=payload,
+            headers={"Content-Type": "application/json"},
+        )
+
+    detail = _assert_validation_400(missing_ct)
+    assert detail.startswith("Validation error in 'body'")
+    assert with_ct.status_code == 200
+    assert with_ct.json()["improved_prompt"] == "test improved prompt"
+    assert get_selector.await_count == 1
+    assert selector.select.call_count == 1
+
+
 def test_malformed_json_is_custom_400_not_422() -> None:
     client = TestClient(app)
     response = client.post(
