@@ -4,7 +4,7 @@
 
 import { fetchWithTimeout } from "../fetchWrapper";
 
-describe("fetchWrapper", () => {
+describe.skipIf(process.env.RUN_LIVE_TESTS !== "1")("fetchWrapper", () => {
   test("fetchWithTimeout works without timeout", async () => {
     const response = await fetchWithTimeout("http://localhost:11434/api/tags", {
       method: "GET",
@@ -23,7 +23,7 @@ describe("fetchWrapper", () => {
   }, 10000);
 
   test("fetchWithTimeout works with headers and body", async () => {
-    const response = await fetchWithTimeout("http://localhost:8000/health", {
+    const response = await fetchWithTimeout("http://localhost:8001/health", {
       method: "GET",
       headers: { Accept: "application/json" },
       timeout: 5000,

@@ -2,8 +2,10 @@
 import logging
 
 import dspy
+from dspy.utils.exceptions import AdapterParseError
 
 from hemdov.domain.dspy_modules.prompt_improver import PromptImproverSignature
+from hemdov.domain.errors import LLMIncompleteResponseError, UpstreamLLMError
 
 from .base import PromptImproverStrategy
 
@@ -43,6 +45,10 @@ class SimpleStrategy(PromptImproverStrategy):
 
         try:
             result = self.improver(original_idea=original_idea, context=context)
+        except UpstreamLLMError:
+            raise
+        except AdapterParseError:
+            raise LLMIncompleteResponseError("LLM provider returned an incomplete response.") from None
         except Exception as e:
             logger.error(f"DSPy Predict error in SimpleStrategy: {e}")
             raise RuntimeError(f"DSPy PromptImprover failed: {e}") from e

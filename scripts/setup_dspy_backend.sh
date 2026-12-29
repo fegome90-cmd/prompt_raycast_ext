@@ -8,13 +8,13 @@ echo "🚀 Setting up DSPy Prompt Improver Backend..."
 if not command -v python3 >/dev/null
     echo "❌ Python 3 is required. Please install Python 3.8+"
     exit 1
-fi
+end
 
 # Check if uv is installed
 if not command -v uv >/dev/null
     echo "❌ uv is required. Install it with: brew install uv"
     exit 1
-fi
+end
 
 # Install dependencies
 echo "📚 Installing dependencies..."
@@ -23,9 +23,13 @@ uv sync --all-extras
 # Create environment file
 if not test -f .env
     echo "📝 Creating environment configuration..."
+    umask 077
     cp .env.example .env
     echo "✅ Created .env file - please review and update as needed"
-fi
+end
+
+# Ensure .env is owner-only (also covers a pre-existing .env)
+chmod 600 .env
 
 # Check if Ollama is installed and running
 if command -v ollama >/dev/null
@@ -34,10 +38,10 @@ if command -v ollama >/dev/null
         echo "✅ Ollama is running"
     else
         echo "⚠️ Ollama installed but not running. Start with: ollama serve"
-    fi
+    end
 else
     echo "⚠️ Ollama not found. Install with: curl -fsSL https://ollama.ai/install.sh | sh"
-fi
+end
 
 # Test imports
 echo "🧪 Testing DSPy imports..."
@@ -69,4 +73,4 @@ if test $status -eq 0
 else
     echo "❌ Setup failed. Please check error messages above."
     exit 1
-fi
+end

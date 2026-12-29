@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Pre-commit hook:
+#   1. Validates staged dashboard/package.json has "localhost": true.
+#   2. Blocks forbidden sensitive filenames (NUL-safe, matching .gitignore).
+#   3. Runs Gitleaks against the staged changes (fail closed).
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+PYTHON_BIN="$ROOT/.venv/bin/python"
+if [ ! -x "$PYTHON_BIN" ]; then
+  PYTHON_BIN="$(command -v python3 || true)"
+fi
+
+# 1. Staged manifest check (reads the staged index blob, never the working tree)
+if git cat-file -e :dashboard/package.json 2>/dev/null; then
+  if [ -z "$PYTHON_BIN" ]; then
+    echo "Missing localhost permission: python3 is required to validate dashboard/package.json" >&2
+    exit 1
+  fi
+  pkg_check_rc=0
+  git show :dashboard/package.json | "$PYTHON_BIN" -c '
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin)
+except json.JSONDecodeError as exc:
+    sys.stderr.write(f"Missing localhost permission: invalid JSON in dashboard/package.json: {exc}\n")
+    sys.exit(1)
+
+if not isinstance(data, dict) or data.get("localhost") is not True:
+    sys.stderr.write("Missing localhost permission: dashboard/package.json must contain \"localhost\": true\n")
+    sys.exit(1)
+' || pkg_check_rc=$?
+  if [ "$pkg_check_rc" -ne 0 ]; then
+    exit 1
+  fi
+fi
+
+# 2. NUL-safe filename blocklist over staged files (handles spaces/Unicode)
+while IFS= read -r -d '' path; do
+  base="${path##*/}"
+  case "$base" in
+    .env|.env.*)
+      if [ "$base" != ".env.example" ] && [ "$base" != ".env.template" ]; then
+        echo "Forbidden sensitive filename staged: $path" >&2
+        exit 1
+      fi
+      ;;
+    *.pem|*.key|*.p12|*.pfx|*.jks|*.db|*.db-wal|*.db-shm|*.sqlite*|secrets.json|credentials.json|.npmrc|.pypirc|id_rsa*|id_ed25519*)
+      echo "Forbidden sensitive filename staged: $path" >&2
+      exit 1
+      ;;
+  esac
+done < <(git diff --cached --diff-filter=ACMR -z --name-only)
+
+# 3. Gitleaks staged secret scan (fail closed unless explicitly skipped)
+if [ "${SKIP_GITLEAKS:-0}" = "1" ]; then
+  echo "WARNING: SKIP_GITLEAKS=1 set; skipping secret scan" >&2
+  exit 0
+fi
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "gitleaks is required to commit. Install it with: brew install gitleaks" >&2
+  echo "Or set SKIP_GITLEAKS=1 to bypass this check explicitly." >&2
+  exit 1
+fi
+
+scan_rc=0
+gitleaks git --pre-commit --staged --config "$ROOT/.gitleaks.toml" --redact --no-banner --exit-code 42 || scan_rc=$?
+
+if [ "$scan_rc" -eq 0 ]; then
+  exit 0
+elif [ "$scan_rc" -eq 42 ]; then
+  echo "Secret detected in staged changes" >&2
+  exit 1
+else
+  echo "Gitleaks configuration or execution error (exit $scan_rc)" >&2
+  exit 1
+fi

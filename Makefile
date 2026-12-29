@@ -2,15 +2,18 @@
 .PHONY: dataset normalize merge regen-all
 .PHONY: test test-fewshot test-backend eval eval-full
 .PHONY: ray-dev ray-status ray-check ray-logs
+.PHONY: viewer history-api history-stats history-search
+.PHONY: install-hooks security-check
 .PHONY: clean
 
 SHELL := /bin/bash
 
 # Configuration
 PYTHON := .venv/bin/python
+PM2_NAME := raycast-ext-api
 BACKEND_PID := .tmp/backend.pid
 BACKEND_LOG := .logs/backend.log
-BACKEND_PORT := 8000
+BACKEND_PORT := 8001
 RAYCAST_DIR := dashboard
 RAYCAST_PID := .raycast-dev.pid
 
@@ -26,12 +29,12 @@ help: ## Show this help message
 	@echo ""
 	@echo "Backend (DSPy + DeepSeek):"
 	@echo "  make backend        - Start DSPy backend server (foreground)"
-	@echo "  make dev            - Start backend in background (dev mode)"
-	@echo "  make stop           - Stop background backend"
-	@echo "  make restart        - Restart background backend"
+	@echo "  make dev            - Start backend in PM2 (background mode)"
+	@echo "  make stop           - Stop backend in PM2"
+	@echo "  make restart        - Restart backend in PM2"
 	@echo "  make health         - Check backend health"
-	@echo "  make logs           - Show backend logs (tail -f)"
-	@echo "  make status         - Show backend status"
+	@echo "  make logs           - Show backend logs from PM2"
+	@echo "  make status         - Show backend status from PM2"
 	@echo ""
 	@echo "Raycast Frontend:"
 	@echo "  make ray-check      - Check localhost permission in package.json"
@@ -55,8 +58,14 @@ help: ## Show this help message
 	@echo "Utils:"
 	@echo "  make clean          - Clean generated files"
 	@echo ""
+	@echo "Prompt Viewer:"
+	@echo "  make viewer         - Open prompt viewer in browser"
+	@echo "  make history-api    - Test history API (list)"
+	@echo "  make history-stats  - Get history statistics"
+	@echo "  make history-search - Search prompts (usage: make history-search Q=query)"
+	@echo ""
 	@echo "Examples:"
-	@echo "  make dev            # Start backend in background"
+	@echo "  make dev            # Start backend in PM2"
 	@echo "  make ray-dev        # Start Raycast dev server"
 	@echo "  make health         # Check if backend is running"
 	@echo "  make stop           # Stop backend when done"
@@ -69,13 +78,19 @@ setup: ## Install Python dependencies
 	@printf "\033[34m→ Installing Python dependencies...\033[0m\n"
 	@uv sync --all-extras
 
-env: ## Create .env from .env.example
+env: ## Create .env from .env.example (mode 600)
 	@if [ ! -f .env ]; then \
-		cp .env.example .env; \
-		printf "\033[32m✓ .env file created\033[0m\n"; \
+		install -m 600 .env.example .env; \
+		printf "\033[32m✓ .env file created (mode 600)\033[0m\n"; \
 	else \
-		printf "\033[33m⚠️  .env already exists\033[0m\n"; \
+		chmod 600 .env; \
+		printf "\033[33m⚠️  .env already exists (mode enforced to 600)\033[0m\n"; \
 	fi
+
+install-hooks: ## Install versioned git hooks (core.hooksPath=.githooks)
+	@printf "\033[34m→ Installing git hooks...\033[0m\n"
+	@chmod +x .githooks/pre-commit && git config --local core.hooksPath .githooks
+	@printf "\033[32m✓ Git hooks installed (core.hooksPath=.githooks)\033[0m\n"
 
 # =============================================================================
 # Backend
@@ -83,91 +98,36 @@ env: ## Create .env from .env.example
 
 backend: ## Start DSPy backend server (foreground)
 	@printf "\033[34m→ Starting DSPy backend on port $(BACKEND_PORT)...\033[0m\n"
-	@$(PYTHON) api/main.py
+	@$(PYTHON) -m api.launcher
 
-dev: ## Start backend in background (for development)
-	@printf "\033[34m→ Starting DSPy backend in background...\033[0m\n"
-	@running=0; \
-	if [ -f $(BACKEND_PID) ]; then \
-		pid=$$(cat $(BACKEND_PID)); \
-		if ps -p $$pid > /dev/null 2>&1; then \
-			printf "\033[33m⚠️  Backend already running (PID: $$pid)\033[0m\n"; \
-			running=1; \
-		fi; \
-	fi; \
-	if [ $$running -eq 0 ]; then \
-		listeners=$$(lsof -t -iTCP:$(BACKEND_PORT) -sTCP:LISTEN 2>/dev/null | tr '\n' ' '); \
-		if [ -n "$$listeners" ]; then \
-			printf "\033[33m⚠️  Port $(BACKEND_PORT) already in use (PID(s): $$listeners)\033[0m\n"; \
-			running=1; \
-		fi; \
-	fi; \
-	if [ $$running -eq 1 ]; then \
-		$(MAKE) --silent health; \
-	else \
-		nohup $(PYTHON) api/main.py > $(BACKEND_LOG) 2>&1 & echo $$! > $(BACKEND_PID); \
-		printf "\033[32m✓ Backend started in background\033[0m\n"; \
-		printf "\033[34m→ Logs: tail -f $(BACKEND_LOG)\033[0m\n"; \
-		sleep 2; \
-		$(MAKE) --silent health; \
-	fi
+dev: ## Start backend in PM2 (background)
+	@printf "\033[34m→ Starting DSPy backend in PM2...\033[0m\n"
+	@pm2 start $(PYTHON) --name $(PM2_NAME) -- -m api.launcher
+	@printf "\033[32m✓ Backend started in PM2\033[0m\n"
+	@printf "\033[34m→ Logs: pm2 logs $(PM2_NAME)\033[0m\n"
+	@sleep 2
+	@$(MAKE) --silent health
 
-stop: ## Stop background backend
-	@printf "\033[34m→ Stopping backend...\033[0m\n"
-	@if [ -f $(BACKEND_PID) ]; then \
-		pid=$$(cat $(BACKEND_PID)); \
-		if ps -p $$pid > /dev/null 2>&1; then \
-			kill $$pid; \
-			rm $(BACKEND_PID); \
-			printf "\033[32m✓ Backend stopped\033[0m\n"; \
-		else \
-			rm $(BACKEND_PID); \
-			printf "\033[33m⚠️  Backend was not running\033[0m\n"; \
-		fi; \
-	else \
-		printf "\033[33m⚠️  No PID file found\033[0m\n"; \
-	fi
+stop: ## Stop background backend in PM2
+	@printf "\033[34m→ Stopping backend in PM2...\033[0m\n"
+	@pm2 stop $(PM2_NAME) || true
+	@printf "\033[32m✓ Backend stopped\033[0m\n"
 
-restart: ## Restart backend
-	@$(MAKE) --silent stop
-	@$(MAKE) --silent dev
+restart: ## Restart backend in PM2
+	@pm2 restart $(PM2_NAME)
 
 health: ## Check backend health
 	@printf "\033[34m→ Checking backend health...\033[0m\n"
 	@curl -s http://localhost:$(BACKEND_PORT)/health | python3 -m json.tool 2>/dev/null || printf "\033[33m⚠️  Backend not responding\033[0m\n"
 
-logs: ## Show backend logs
-	@tail -f $(BACKEND_LOG)
+logs: ## Show backend logs from PM2
+	@pm2 logs $(PM2_NAME)
 
-status: ## Show backend status
-	@printf "\033[1mBackend Status:\033[0m\n"
-	@if [ -f $(BACKEND_PID) ]; then \
-		pid=$$(cat $(BACKEND_PID)); \
-		if ps -p $$pid > /dev/null 2>&1; then \
-			printf "\033[32m● Running\033[0m (PID: $$pid)\n"; \
-			echo ""; \
-			$(MAKE) --silent health; \
-		else \
-			listeners=$$(lsof -t -iTCP:$(BACKEND_PORT) -sTCP:LISTEN 2>/dev/null | tr '\n' ' '); \
-			if [ -n "$$listeners" ]; then \
-				printf "\033[32m● Running\033[0m (port $(BACKEND_PORT), PID(s): $$listeners)\n"; \
-				echo ""; \
-				$(MAKE) --silent health; \
-			else \
-				printf "\033[33m○ Stopped\033[0m (stale PID file)\n"; \
-				rm $(BACKEND_PID); \
-			fi; \
-		fi; \
-	else \
-		listeners=$$(lsof -t -iTCP:$(BACKEND_PORT) -sTCP:LISTEN 2>/dev/null | tr '\n' ' '); \
-		if [ -n "$$listeners" ]; then \
-			printf "\033[32m● Running\033[0m (port $(BACKEND_PORT), PID(s): $$listeners)\n"; \
-			echo ""; \
-			$(MAKE) --silent health; \
-		else \
-			printf "\033[33m○ Stopped\033[0m\n"; \
-		fi; \
-	fi
+status: ## Show backend status from PM2
+	@printf "\033[1mBackend Status (PM2):\033[0m\n"
+	@pm2 show $(PM2_NAME) | grep -E "status|uptime|restarts|pid"
+	@echo ""
+	@$(MAKE) --silent health
 
 # =============================================================================
 # Dataset Generation
@@ -219,7 +179,7 @@ ray-check: ## Check localhost permission in package.json
 	@printf "\033[34m→ Checking localhost permission...\033[0m\n"
 	@if grep -q '"localhost": true' $(RAYCAST_DIR)/package.json; then \
 		printf "\033[32m✓ Localhost permission is present\033[0m\n"; \
-		printf "   Extension can connect to http://localhost:8000\n"; \
+		printf "   Extension can connect to http://localhost:$(BACKEND_PORT)\n"; \
 	else \
 		printf "\033[31m✗ CRITICAL: Localhost permission MISSING from package.json\033[0m\n"; \
 		printf "\n"; \
@@ -264,6 +224,47 @@ ray-logs: ## Show Raycast dev server logs
 	fi
 
 # =============================================================================
+# Security
+# =============================================================================
+
+security-check: ## Verify hooks, .env permissions, ignore hygiene, and staged secrets
+	@printf "\033[34m→ Running security checks...\033[0m\n"
+	@hooks_path="$$(git config --local --get core.hooksPath || true)"; \
+	if [ "$$hooks_path" != ".githooks" ]; then \
+		printf "\033[31m✗ core.hooksPath is '%s', expected '.githooks' (run: make install-hooks)\033[0m\n" "$$hooks_path"; \
+		exit 1; \
+	fi; \
+	printf "\033[32m✓ core.hooksPath is .githooks\033[0m\n"
+	@if [ -f .env ]; then \
+		$(PYTHON) -c 'import os, stat, sys; m = stat.S_IMODE(os.stat(".env").st_mode); sys.exit(0) if m == 0o600 else sys.exit(f".env mode is {oct(m)}, expected 0o600")'; \
+		printf "\033[32m✓ .env mode is 600\033[0m\n"; \
+	else \
+		printf "\033[33m⚠️  .env not present; skipping mode check\033[0m\n"; \
+	fi
+	@ignored="$$(git ls-files -i -c --exclude-standard)"; \
+	unexpected="$$(printf '%s\n' "$$ignored" | grep -vx 'coverage.json' | grep -v '^$$' || true)"; \
+	if [ -n "$$unexpected" ]; then \
+		printf "\033[31m✗ Unexpected tracked files matching .gitignore:\033[0m\n%s\n" "$$unexpected"; \
+		exit 1; \
+	fi; \
+	printf "\033[32m✓ No unexpected tracked ignored files\033[0m\n"
+	@if ! command -v gitleaks >/dev/null 2>&1; then \
+		printf "\033[31m✗ gitleaks is required (brew install gitleaks)\033[0m\n"; \
+		exit 1; \
+	fi
+	@rc=0; \
+	gitleaks git --pre-commit --staged --config .gitleaks.toml --redact --no-banner --exit-code 42 || rc=$$?; \
+	if [ "$$rc" -eq 0 ]; then \
+		printf "\033[32m✓ No secrets detected in staged changes\033[0m\n"; \
+	elif [ "$$rc" -eq 42 ]; then \
+		printf "\033[31m✗ Secret detected in staged changes\033[0m\n"; \
+		exit 1; \
+	else \
+		printf "\033[31m✗ Gitleaks configuration or execution error (exit %s)\033[0m\n" "$$rc"; \
+		exit 1; \
+	fi
+
+# =============================================================================
 # Utils
 # =============================================================================
 
@@ -273,6 +274,26 @@ clean: ## Clean generated files
 	@rm -rf models/*.json
 	@rm -f eval/quality-gates-comparison*.json
 	@printf "\033[32m✓ Cleaned\033[0m\n"
+
+# =============================================================================
+# Prompt Viewer
+# =============================================================================
+
+viewer: ## Open prompt viewer in browser
+	@printf "\033[34m→ Opening prompt viewer...\033[0m\n"
+	@open http://localhost:$(BACKEND_PORT)/static/viewer.html
+
+history-api: ## Test history API endpoint (list)
+	@printf "\033[34m→ Testing history API...\033[0m\n"
+	@curl -s http://localhost:$(BACKEND_PORT)/api/v1/history/ | python3 -m json.tool 2>/dev/null || printf "\033[33m⚠️  API not responding\033[0m\n"
+
+history-stats: ## Get history statistics
+	@printf "\033[34m→ Getting history stats...\033[0m\n"
+	@curl -s http://localhost:$(BACKEND_PORT)/api/v1/history/stats | python3 -m json.tool 2>/dev/null || printf "\033[33m⚠️  API not responding\033[0m\n"
+
+history-search: ## Search prompts (usage: make history-search Q=query)
+	@printf "\033[34m→ Searching prompts for '$(Q)'...\033[0m\n"
+	@curl -s "http://localhost:$(BACKEND_PORT)/api/v1/history/search?q=$(Q)" | python3 -m json.tool 2>/dev/null || printf "\033[33m⚠️  API not responding\033[0m\n"
 
 # Default target
 .DEFAULT_GOAL := help

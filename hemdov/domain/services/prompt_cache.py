@@ -6,21 +6,21 @@ Cache key is SHA256(idea + context + mode) for deterministic lookups.
 """
 
 import hashlib
-import json
 import logging
 from datetime import UTC, datetime
 from typing import TypedDict
 
-import aiosqlite
-
 from hemdov.domain.dto.nlac_models import NLaCRequest, PromptObject
+from hemdov.domain.ports.cache_repository import CacheRepository
 
 
 class CacheStats(TypedDict):
     """Type-safe cache statistics dictionary."""
+
     total_entries: int
     total_hits: int
     avg_hit_count: float
+
 
 logger = logging.getLogger(__name__)
 
@@ -35,12 +35,12 @@ class PromptCache:
     - Automatic last_accessed timestamp updates
     """
 
-    def __init__(self, repository=None):
+    def __init__(self, repository: CacheRepository | None = None):
         """
         Initialize cache with optional repository.
 
         Args:
-            repository: Optional PromptRepository for persistent cache.
+            repository: Optional CacheRepository for persistent cache.
                        If None, cache is in-memory only (for testing).
         """
         self.repository = repository
@@ -85,8 +85,10 @@ class PromptCache:
                     await self.repository.update_cache_access(cache_key)
                     logger.debug(f"Cache hit: {cache_key[:8]}...")
                     return cached
-            except (aiosqlite.Error, ConnectionError, TimeoutError, json.JSONDecodeError) as e:
-                logger.warning(f"Cache lookup failed: {type(e).__name__}: {e}, falling back to memory")
+            except (ConnectionError, TimeoutError, ValueError) as e:
+                logger.warning(
+                    f"Cache lookup failed: {type(e).__name__}: {e}, falling back to memory"
+                )
 
         # Fallback to in-memory cache
         if cache_key in self._memory_cache:
@@ -128,7 +130,7 @@ class PromptCache:
                     improved_prompt=prompt_obj.template,
                 )
                 logger.debug(f"Cached to repository: {cache_key[:8]}...")
-            except (aiosqlite.Error, ConnectionError, TimeoutError) as e:
+            except (ConnectionError, TimeoutError, ValueError) as e:
                 logger.warning(f"Failed to persist to repository: {type(e).__name__}: {e}")
 
     async def invalidate(self, request: NLaCRequest) -> bool:
@@ -150,7 +152,7 @@ class PromptCache:
                 if deleted:
                     logger.info(f"Invalidated cache: {cache_key[:8]}...")
                     return True
-            except (aiosqlite.Error, ConnectionError, TimeoutError) as e:
+            except (ConnectionError, TimeoutError, ValueError) as e:
                 logger.warning(f"Cache invalidation failed: {type(e).__name__}: {e}")
 
         # Fallback to in-memory cache
@@ -172,7 +174,7 @@ class PromptCache:
         if self.repository:
             try:
                 return await self.repository.get_cache_stats()
-            except (aiosqlite.Error, ConnectionError, TimeoutError, json.JSONDecodeError) as e:
+            except (ConnectionError, TimeoutError, ValueError) as e:
                 logger.warning(f"Failed to get cache stats: {type(e).__name__}: {e}")
 
         # Fallback to in-memory stats
@@ -197,7 +199,7 @@ class PromptCache:
             try:
                 count = await self.repository.clear_cache()
                 logger.info(f"Cleared {count} cache entries from repository")
-            except (aiosqlite.Error, ConnectionError, TimeoutError) as e:
+            except (ConnectionError, TimeoutError, ValueError) as e:
                 logger.warning(f"Cache clear failed: {type(e).__name__}: {e}")
 
         # Clear in-memory cache

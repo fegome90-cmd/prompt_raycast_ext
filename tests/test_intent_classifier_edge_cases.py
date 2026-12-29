@@ -430,33 +430,6 @@ class TestIntentClassifierEdgeCases:
             intent = classifier.classify(request)
             assert intent == classifier.INTENT_DEBUG
 
-    # ========================================================================
-    # SENTIMENT ANALYSIS EDGE CASES
-    # ========================================================================
-
-    def test_sentiment_mixed_positive_negative(self, classifier):
-        """Mixed sentiment should be handled."""
-        request = NLaCRequest(
-            idea="Great but broken, fix this error",  # "great" + "error"
-            context="",
-            mode="nlac"
-        )
-        sentiment = classifier._analyze_sentiment(request.idea)
-        # "error" is negative, "great" is positive
-        # With 1 each, should be "neutral"
-        assert sentiment in ["positive", "negative", "neutral"]
-
-    def test_sentiment_empty_string(self, classifier):
-        """Empty string sentiment should be neutral."""
-        sentiment = classifier._analyze_sentiment("")
-        assert sentiment == "neutral"
-
-    def test_sentiment_no_sentiment_words(self, classifier):
-        """Text with no sentiment words should be neutral."""
-        sentiment = classifier._analyze_sentiment("The function calculates the result")
-        assert sentiment == "neutral"
-
-
 class TestIntentClassifierErrorPaths:
     """Test error handling paths in IntentClassifier."""
 

@@ -2,7 +2,7 @@
  * Tests for DSPy Prompt Improver Zod schema validation
  *
  * Covers the confidence field handling:
- * - null → default 0.8 transformation
+ * - null → unknown confidence
  * - valid confidence preservation
  * - range validation (0-1)
  */
@@ -21,12 +21,12 @@ describe("DSPyResponseSchema", () => {
   };
 
   describe("confidence field", () => {
-    it("should transform null confidence to default 0.8", () => {
+    it("should keep null confidence unknown", () => {
       const result = DSPyResponseSchema.parse({
         ...validResponse,
         confidence: null,
       });
-      expect(result.confidence).toBe(0.8);
+      expect(result.confidence).toBeUndefined();
     });
 
     it("should preserve valid confidence values", () => {
@@ -39,7 +39,7 @@ describe("DSPyResponseSchema", () => {
 
     it("should handle missing confidence field (undefined)", () => {
       const result = DSPyResponseSchema.parse(validResponse);
-      expect(result.confidence).toBe(0.8);
+      expect(result.confidence).toBeUndefined();
     });
 
     it("should accept confidence at lower bound (0)", () => {
@@ -75,6 +75,20 @@ describe("DSPyResponseSchema", () => {
         }),
       ).toThrow();
     });
+  });
+
+  it("preserves explicitly reported mode and strategy without inventing model identity", () => {
+    const result = DSPyResponseSchema.parse({
+      ...validResponse,
+      backend: "nlac",
+      strategy: "nlac",
+      strategy_meta: { mode: "nlac" },
+    });
+    expect(result.backend).toBe("nlac");
+    expect(result.strategy).toBe("nlac");
+    expect(result.strategy_meta?.mode).toBe("nlac");
+    expect(DSPyResponseSchema.parse(validResponse).strategy_meta).toBeUndefined();
+    expect(result.confidence).toBeUndefined();
   });
 
   describe("required fields", () => {

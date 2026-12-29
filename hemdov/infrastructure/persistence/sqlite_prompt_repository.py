@@ -7,6 +7,7 @@ Async repository implementation using aiosqlite with:
 - Graceful error handling
 - Prompt caching with SHA256 keys
 """
+
 import asyncio
 import json
 import logging
@@ -136,8 +137,7 @@ class SQLitePromptRepository(PromptRepository):
             conn = await self._get_connection()
 
             async with conn.execute(
-                "SELECT * FROM prompt_history WHERE id = ?",
-                (history_id,)
+                "SELECT * FROM prompt_history WHERE id = ?", (history_id,)
             ) as cursor:
                 row = await cursor.fetchone()
                 if row:
@@ -199,11 +199,13 @@ class SQLitePromptRepository(PromptRepository):
         async with self._lock:
             conn = await self._get_connection()
 
-            pattern = f"%{query}%"
+            escaped_query = query.replace("%", "\\%").replace("_", "\\_")
+            pattern = f"%{escaped_query}%"
             async with conn.execute(
                 """
                 SELECT * FROM prompt_history
-                WHERE original_idea LIKE ? OR improved_prompt LIKE ?
+                WHERE original_idea LIKE ? ESCAPE '\\'
+                   OR improved_prompt LIKE ? ESCAPE '\\'
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
@@ -226,7 +228,8 @@ class SQLitePromptRepository(PromptRepository):
             conn = await self._get_connection()
 
             cursor = await conn.execute(
-                "DELETE FROM prompt_history WHERE created_at < datetime('now', '-' || ? || ' days')",
+                "DELETE FROM prompt_history "
+                "WHERE created_at < datetime('now', '-' || ? || ' days')",
                 (days,),
             )
             await conn.commit()
@@ -248,9 +251,7 @@ class SQLitePromptRepository(PromptRepository):
         async with self._lock:
             conn = await self._get_connection()
 
-            async with conn.execute(
-                "SELECT COUNT(*) as total FROM prompt_history"
-            ) as cursor:
+            async with conn.execute("SELECT COUNT(*) as total FROM prompt_history") as cursor:
                 total = (await cursor.fetchone())["total"]
 
             async with conn.execute(
@@ -322,34 +323,33 @@ class SQLitePromptRepository(PromptRepository):
             cache_key: SHA256 hash of (idea + context + mode)
 
         Returns:
-            Dict with cached prompt data or None if not found
+            Dict with cached prompt data or None if not found or on error
         """
         async with self._lock:
-            conn = await self._get_connection()
-            cursor = await conn.execute(
-                "SELECT prompt_id, improved_prompt, hit_count, created_at, last_accessed "
-                "FROM prompt_cache WHERE cache_key = ?",
-                (cache_key,)
-            )
-            row = await cursor.fetchone()
+            try:
+                conn = await self._get_connection()
+                cursor = await conn.execute(
+                    "SELECT prompt_id, improved_prompt, hit_count, created_at, last_accessed "
+                    "FROM prompt_cache WHERE cache_key = ?",
+                    (cache_key,),
+                )
+                row = await cursor.fetchone()
 
-            if row:
-                return {
-                    "cache_key": cache_key,
-                    "prompt_id": row["prompt_id"],
-                    "improved_prompt": row["improved_prompt"],
-                    "hit_count": row["hit_count"],
-                    "created_at": row["created_at"],
-                    "last_accessed": row["last_accessed"],
-                }
-            return None
+                if row:
+                    return {
+                        "cache_key": cache_key,
+                        "prompt_id": row["prompt_id"],
+                        "improved_prompt": row["improved_prompt"],
+                        "hit_count": row["hit_count"],
+                        "created_at": row["created_at"],
+                        "last_accessed": row["last_accessed"],
+                    }
+                return None
+            except (aiosqlite.Error, ConnectionError, TimeoutError) as e:
+                logger.error(f"Failed to get cached prompt: {type(e).__name__}: {e}")
+                return None
 
-    async def cache_prompt(
-        self,
-        cache_key: str,
-        prompt_id: str,
-        improved_prompt: str
-    ) -> bool:
+    async def cache_prompt(self, cache_key: str, prompt_id: str, improved_prompt: str) -> bool:
         """
         Store prompt in cache.
 
@@ -359,7 +359,7 @@ class SQLitePromptRepository(PromptRepository):
             improved_prompt: The prompt template to cache
 
         Returns:
-            True if cached successfully
+            True if cached successfully, False on error
         """
         async with self._lock:
             conn = await self._get_connection()
@@ -373,11 +373,11 @@ class SQLitePromptRepository(PromptRepository):
                     "ON CONFLICT(cache_key) DO UPDATE SET "
                     "improved_prompt = excluded.improved_prompt, "
                     "last_accessed = excluded.last_accessed",
-                    (cache_key, prompt_id, improved_prompt, now, now)
+                    (cache_key, prompt_id, improved_prompt, now, now),
                 )
                 await conn.commit()
                 return True
-            except (aiosqlite.Error, ConnectionError, TimeoutError, json.JSONDecodeError) as e:
+            except (aiosqlite.Error, ConnectionError, TimeoutError) as e:
                 logger.error(f"Failed to cache prompt: {type(e).__name__}: {e}")
                 return False
 
@@ -389,7 +389,7 @@ class SQLitePromptRepository(PromptRepository):
             cache_key: SHA256 hash of (idea + context + mode)
 
         Returns:
-            True if updated successfully
+            True if updated successfully, False on error
         """
         async with self._lock:
             conn = await self._get_connection()
@@ -400,7 +400,7 @@ class SQLitePromptRepository(PromptRepository):
                     "UPDATE prompt_cache "
                     "SET hit_count = hit_count + 1, last_accessed = ? "
                     "WHERE cache_key = ?",
-                    (now, cache_key)
+                    (now, cache_key),
                 )
                 await conn.commit()
                 return True
@@ -416,54 +416,65 @@ class SQLitePromptRepository(PromptRepository):
             cache_key: SHA256 hash of (idea + context + mode)
 
         Returns:
-            True if deleted, False if not found
+            True if deleted, False if not found or on error
         """
         async with self._lock:
-            conn = await self._get_connection()
+            try:
+                conn = await self._get_connection()
 
-            cursor = await conn.execute(
-                "DELETE FROM prompt_cache WHERE cache_key = ?",
-                (cache_key,)
-            )
-            await conn.commit()
-            return cursor.rowcount > 0
+                cursor = await conn.execute(
+                    "DELETE FROM prompt_cache WHERE cache_key = ?", (cache_key,)
+                )
+                await conn.commit()
+                return cursor.rowcount > 0
+            except (aiosqlite.Error, ConnectionError, TimeoutError) as e:
+                logger.error(f"Failed to delete cached prompt: {type(e).__name__}: {e}")
+                return False
 
     async def get_cache_stats(self) -> dict:
         """
         Get cache statistics.
 
         Returns:
-            Dict with cache metrics
+            Dict with cache metrics or empty dict on error
         """
         async with self._lock:
-            conn = await self._get_connection()
-            cursor = await conn.execute(
-                "SELECT "
-                "COUNT(*) as total_entries, "
-                "SUM(hit_count) as total_hits, "
-                "AVG(hit_count) as avg_hit_count, "
-                "MAX(last_accessed) as last_accessed "
-                "FROM prompt_cache"
-            )
-            row = await cursor.fetchone()
+            try:
+                conn = await self._get_connection()
+                cursor = await conn.execute(
+                    "SELECT "
+                    "COUNT(*) as total_entries, "
+                    "SUM(hit_count) as total_hits, "
+                    "AVG(hit_count) as avg_hit_count, "
+                    "MAX(last_accessed) as last_accessed "
+                    "FROM prompt_cache"
+                )
+                row = await cursor.fetchone()
 
-            return {
-                "total_entries": row["total_entries"] or 0,
-                "total_hits": row["total_hits"] or 0,
-                "avg_hit_count": round(row["avg_hit_count"] or 0, 2),
-                "last_accessed": row["last_accessed"],
-            }
+                return {
+                    "total_entries": row["total_entries"] or 0,
+                    "total_hits": row["total_hits"] or 0,
+                    "avg_hit_count": round(row["avg_hit_count"] or 0, 2),
+                    "last_accessed": row["last_accessed"],
+                }
+            except (aiosqlite.Error, ConnectionError, TimeoutError) as e:
+                logger.error(f"Failed to get cache stats: {type(e).__name__}: {e}")
+                return {}
 
     async def clear_cache(self) -> int:
         """
         Clear all cache entries.
 
         Returns:
-            Number of entries cleared
+            Number of entries cleared, 0 on error
         """
         async with self._lock:
-            conn = await self._get_connection()
+            try:
+                conn = await self._get_connection()
 
-            cursor = await conn.execute("DELETE FROM prompt_cache")
-            await conn.commit()
-            return cursor.rowcount
+                cursor = await conn.execute("DELETE FROM prompt_cache")
+                await conn.commit()
+                return cursor.rowcount
+            except (aiosqlite.Error, ConnectionError, TimeoutError) as e:
+                logger.error(f"Failed to clear cache: {type(e).__name__}: {e}")
+                return 0

@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from eval.src.dspy_prompt_improver import PromptImprover
 from hemdov.infrastructure.config import Settings
-from hemdov.infrastructure.adapters.litellm_dspy_adapter_prompt import create_deepseek_adapter
+from hemdov.infrastructure.adapters.deepseek_adapter import create_deepseek_adapter
 from hemdov.interfaces import container
 
 
@@ -162,7 +162,7 @@ def main():
     settings = container.get(Settings)
     lm = create_deepseek_adapter(
         model=settings.LLM_MODEL,
-        api_key=settings.DEEPSEEK_API_KEY,
+        api_key=settings.get_secret("DEEPSEEK_API_KEY"),
         temperature=0.0,  # Deterministic for training
     )
     dspy.configure(lm=lm)

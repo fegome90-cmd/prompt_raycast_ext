@@ -15,8 +15,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api.main import app
+from hemdov.domain.enums import FrameworkType
 from hemdov.domain.metrics.dimensions import (
-    FrameworkType,
     ImpactMetrics,
     PerformanceMetrics,
     PromptMetrics,

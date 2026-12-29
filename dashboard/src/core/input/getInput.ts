@@ -22,7 +22,7 @@ const LOG_PREFIX = "[Input]";
  * 🔴 DO NOT lower this minimum below 5 - will re-introduce accidental triggers
  * 🔴 DO NOT make different minimums for selection vs clipboard - must be consistent
  */
-export async function getInput(): Promise<{
+export async function getInput(signal?: AbortSignal): Promise<{
   source: "selection" | "clipboard" | "none";
   text: string;
 }> {
@@ -33,7 +33,7 @@ export async function getInput(): Promise<{
     console.log(`${LOG_PREFIX} Attempting getSelectedText()...`);
     const selected = await getSelectedText();
     const trimmed = selected?.trim();
-    console.log(`${LOG_PREFIX} Selection: "${trimmed?.substring(0, 50)}..." (length: ${trimmed?.length || 0})`);
+    console.log(`${LOG_PREFIX} Selection: length ${trimmed?.length || 0}`);
 
     if (trimmed && trimmed.length >= 5) {
       console.log(`${LOG_PREFIX} ✅ Using selection (${trimmed.length} chars)`);
@@ -47,12 +47,15 @@ export async function getInput(): Promise<{
     console.error(`${LOG_PREFIX} ❌ getSelectedText() failed:`, error);
   }
 
+  // The selection lookup can finish after the command has closed.
+  if (signal?.aborted) return { source: "none", text: "" };
+
   // Try clipboard
   try {
     console.log(`${LOG_PREFIX} Attempting Clipboard.readText()...`);
     const clipboard = await Clipboard.readText();
     const trimmed = clipboard?.trim();
-    console.log(`${LOG_PREFIX} Clipboard: "${trimmed?.substring(0, 50)}..." (length: ${trimmed?.length || 0})`);
+    console.log(`${LOG_PREFIX} Clipboard: length ${trimmed?.length || 0}`);
 
     if (trimmed && trimmed.length >= 5) {
       console.log(`${LOG_PREFIX} ✅ Using clipboard (${trimmed.length} chars)`);

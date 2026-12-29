@@ -8,19 +8,57 @@ Tests cover:
 """
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
 # Import the FastAPI app
+import api.prompt_improver_api as api_module
 from api.main import app
+from api.rate_limiter import limiter
+from hemdov.domain.errors import (
+    LLMAuthenticationError,
+    LLMIncompleteResponseError,
+    LLMInsufficientBalanceError,
+    LLMRateLimitError,
+    LLMUpstreamFailureError,
+    LLMUpstreamTimeoutError,
+    LLMUpstreamUnavailableError,
+)
 
 
 @pytest.fixture
 def client():
-    """Create test client for FastAPI app."""
-    return TestClient(app)
+    """Create test client for FastAPI app with DB and rate-limit isolation."""
+    limiter.reset()
+    had_legacy_available = hasattr(app.state, "legacy_available")
+    previous_legacy_available = getattr(app.state, "legacy_available", False)
+    app.state.legacy_available = True
+
+    fake_repo = AsyncMock()
+    fake_repo.save = AsyncMock(return_value=None)
+
+    async def _isolated_get_repository(settings):
+        if not settings.SQLITE_ENABLED:
+            return None
+        if not await api_module._circuit_breaker.should_attempt():
+            return None
+        return fake_repo
+
+    try:
+        with patch(
+            "api.prompt_improver_api.get_repository",
+            side_effect=_isolated_get_repository,
+        ):
+            yield TestClient(app)
+    finally:
+        limiter.reset()
+        if had_legacy_available:
+            app.state.legacy_available = previous_legacy_available
+        else:
+            delattr(app.state, "legacy_available")
 
 
 class TestMetricsExceptionHandling:
@@ -105,7 +143,11 @@ class TestTimeoutHandling:
     def test_strategy_timeout_returns_504(self, client):
         """Timeout returns 504 Gateway Timeout."""
         with patch('api.prompt_improver_api.asyncio.wait_for') as mock_wait:
-            mock_wait.side_effect = asyncio.TimeoutError()
+            def _raise_timeout(coro, *args, **kwargs):
+                coro.close()
+                raise asyncio.TimeoutError()
+
+            mock_wait.side_effect = _raise_timeout
 
             response = client.post("/api/v1/improve-prompt", json={
                 "idea": "Test prompt idea",
@@ -113,6 +155,118 @@ class TestTimeoutHandling:
             })
 
             assert response.status_code == 504
+            assert response.json() == {
+                "detail": "LLM provider request timed out. Please try again.",
+                "error_code": "llm_timeout",
+            }
+
+
+class TestUpstreamLLMErrorHandling:
+    """Typed upstream errors map to fixed status/error_code without leaks."""
+
+    SECRET_MESSAGE = "provider said: sk-synthetic-secret-should-never-leak"
+    SECRET_KEY = "sk-synthetic-secret-should-never-leak"
+
+    @staticmethod
+    def _selector_for(error: Exception) -> Mock:
+        mock_selector_instance = Mock()
+        mock_strategy = Mock()
+        mock_strategy.name = "simple"
+        mock_strategy.improve = Mock(side_effect=error)
+        mock_selector_instance.select.return_value = mock_strategy
+        mock_selector_instance.get_complexity.return_value = Mock(value="simple")
+        mock_selector_instance.get_degradation_flags.return_value = {}
+        return mock_selector_instance
+
+    @pytest.mark.parametrize(
+        ("exception_cls", "expected_status", "expected_error_code", "expected_detail"),
+        [
+            (
+                LLMAuthenticationError,
+                502,
+                "llm_authentication_failed",
+                "LLM provider authentication failed.",
+            ),
+            (
+                LLMInsufficientBalanceError,
+                502,
+                "llm_insufficient_balance",
+                "LLM provider account has insufficient balance.",
+            ),
+            (
+                LLMRateLimitError,
+                429,
+                "llm_rate_limited",
+                "LLM provider rate limit exceeded. Please try again later.",
+            ),
+            (
+                LLMUpstreamUnavailableError,
+                503,
+                "llm_unavailable",
+                "LLM provider is temporarily unavailable. Please try again.",
+            ),
+            (
+                LLMUpstreamTimeoutError,
+                504,
+                "llm_timeout",
+                "LLM provider request timed out. Please try again.",
+            ),
+            (
+                LLMUpstreamFailureError,
+                502,
+                "llm_upstream_error",
+                "LLM provider returned an error.",
+            ),
+            (
+                LLMIncompleteResponseError,
+                502,
+                "llm_incomplete_response",
+                "LLM provider returned an incomplete response.",
+            ),
+        ],
+    )
+    def test_upstream_llm_error_subclass_maps_to_canonical_response_without_leak(
+        self,
+        client,
+        exception_cls,
+        expected_status,
+        expected_error_code,
+        expected_detail,
+    ):
+        selector_instance = self._selector_for(exception_cls(self.SECRET_MESSAGE))
+        with patch(
+            "api.prompt_improver_api.get_strategy_selector",
+            return_value=selector_instance,
+        ):
+            response = client.post(
+                "/api/v1/improve-prompt",
+                json={"idea": "Test prompt idea", "mode": "legacy"},
+            )
+
+        assert response.status_code == expected_status
+        payload = response.json()
+        assert payload == {
+            "detail": expected_detail,
+            "error_code": expected_error_code,
+        }
+        serialized = json.dumps(payload)
+        assert self.SECRET_MESSAGE not in serialized
+        assert self.SECRET_KEY not in serialized
+        assert self.SECRET_KEY not in response.text
+
+    def test_plain_runtime_error_still_returns_500(self, client):
+        selector_instance = self._selector_for(RuntimeError("boom"))
+        with patch(
+            "api.prompt_improver_api.get_strategy_selector",
+            return_value=selector_instance,
+        ):
+            response = client.post(
+                "/api/v1/improve-prompt",
+                json={"idea": "Test prompt idea", "mode": "legacy"},
+            )
+
+        assert response.status_code == 500
+        assert "boom" not in response.text
 
 
 class TestLLMErrorHandling:
@@ -137,6 +291,11 @@ class TestLLMErrorHandling:
             })
 
             assert response.status_code == 503
+            assert mock_strategy.improve.called
+            assert (
+                response.json()["detail"]
+                != "Legacy model configuration unavailable. Local NLaC remains available."
+            )
 
 
 class TestDegradationFlags:

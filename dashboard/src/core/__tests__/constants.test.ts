@@ -34,8 +34,8 @@ describe("constants", () => {
       expect(ENGINE_NAMES.ollama.length).toBeGreaterThan(0);
     });
 
-    it("dspy name indicates Haiku model", () => {
-      expect(ENGINE_NAMES.dspy.toLowerCase()).toContain("haiku");
+    it("dspy name indicates unreported mode", () => {
+      expect(ENGINE_NAMES.dspy).toBe("Backend (mode not reported)");
     });
   });
 });

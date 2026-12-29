@@ -14,13 +14,16 @@ from enum import Enum
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from api.circuit_breaker import CircuitBreaker
+from api.rate_limiter import limiter
 from api.quality_gates import GateReport, evaluate_output, get_template_summary
 from eval.src.dspy_prompt_improver import PromptImprover
 from eval.src.strategy_selector import StrategySelector
 from hemdov.domain.entities.prompt_history import PromptHistory
+from hemdov.domain.errors import UpstreamLLMError
 from hemdov.domain.metrics.evaluators import (
     ImpactData,
     PromptMetricsCalculator,
@@ -104,6 +107,7 @@ def normalize_framework_for_history(framework_raw: str) -> tuple[str, bool]:
         "tree-of-thoughts",
         "decomposition",
         "role-playing",
+        "general",
     }
 
     if normalized in valid_frameworks:
@@ -117,6 +121,8 @@ def normalize_framework_for_history(framework_raw: str) -> tuple[str, bool]:
         return "tree-of-thoughts", False
     if "role" in normalized:
         return "role-playing", False
+    if "general" in normalized:
+        return "general", False
 
     # Safe default that preserves write path stability for unknown framework variants.
     return "decomposition", True
@@ -329,7 +335,8 @@ async def get_strategy_selector(settings: Settings, use_nlac: bool = False) -> S
 
 
 @router.post("/improve-prompt", response_model=ImprovePromptResponse)
-async def improve_prompt(request: ImprovePromptRequest, http_request: Request):
+@limiter.limit("20/minute")
+async def improve_prompt(req: ImprovePromptRequest, request: Request):
     """
     Improve a raw idea into a high-quality structured prompt.
 
@@ -360,16 +367,18 @@ async def improve_prompt(request: ImprovePromptRequest, http_request: Request):
     settings = container.get(Settings)
 
     # Use StrategySelector for intelligent strategy routing
-    # NLaC mode is enabled when request.mode == "nlac"
-    use_nlac = request.mode == "nlac"
+    # NLaC mode is enabled when req.mode == "nlac"
+    use_nlac = req.mode == "nlac"
+    if not use_nlac and getattr(request.app.state, "legacy_available", False) is not True:
+        raise HTTPException(status_code=503, detail="Legacy model configuration unavailable. Local NLaC remains available.")
     selector = await get_strategy_selector(settings, use_nlac=use_nlac)
-    strategy = selector.select(request.idea, request.context)
-    complexity = selector.get_complexity(request.idea, request.context)
+    strategy = selector.select(req.idea, req.context)
+    complexity = selector.get_complexity(req.idea, req.context)
 
     # Log strategy selection for observability
     logger.info(
-        f"Mode: {request.mode} | Strategy: {strategy.name} | "
-        f"Complexity: {complexity.value} | Idea: {len(request.idea)} chars"
+        f"Mode: {req.mode} | Strategy: {strategy.name} | "
+        f"Complexity: {complexity.value} | Idea: {len(req.idea)} chars"
     )
 
     # Start timer for latency
@@ -385,8 +394,8 @@ async def improve_prompt(request: ImprovePromptRequest, http_request: Request):
         result = await asyncio.wait_for(
             asyncio.to_thread(
                 strategy.improve,
-                original_idea=request.idea,
-                context=request.context
+                original_idea=req.idea,
+                context=req.context
             ),
             timeout=STRATEGY_TIMEOUT_SECONDS
         )
@@ -412,8 +421,8 @@ async def improve_prompt(request: ImprovePromptRequest, http_request: Request):
             # Calculate metrics using calculate_from_history with timing
             metrics_start = time.time()
             metrics = _metrics_calculator.calculate_from_history(
-                original_idea=request.idea,
-                context=request.context,
+                original_idea=req.idea,
+                context=req.context,
                 improved_prompt=result.improved_prompt,
                 role=result.role,
                 directive=result.directive,
@@ -481,25 +490,25 @@ async def improve_prompt(request: ImprovePromptRequest, http_request: Request):
 
         # Build response
         # Classify intent for response (used by tests)
-        intent = _classify_intent(request.idea, request.context)
+        intent = _classify_intent(req.idea, req.context)
 
         prompt_id = _generate_stable_prompt_id(
-            request.idea, request.context, request.mode
+            req.idea, req.context, req.mode
         )
         request_id = (
-            getattr(http_request.state, "request_id", None)
+            getattr(request.state, "request_id", None)
             or prompt_id
         )
         persistence_failed = False
 
         history_task_coro = _save_history_async(
             settings=settings,
-            original_idea=request.idea,
-            context=request.context,
+            original_idea=req.idea,
+            context=req.context,
             result=result,
             backend=strategy.name,  # Use strategy name instead of backend
             latency_ms=latency_ms,
-            mode=request.mode,
+            mode=req.mode,
             request_id=request_id,
         )
         try:
@@ -515,7 +524,7 @@ async def improve_prompt(request: ImprovePromptRequest, http_request: Request):
                 type(e).__name__,
                 request_id,
                 strategy.name,
-                request.mode,
+                req.mode,
                 latency_ms,
             )
 
@@ -533,7 +542,7 @@ async def improve_prompt(request: ImprovePromptRequest, http_request: Request):
             intent=intent,
             strategy_meta={
                 "complexity": complexity.value,
-                "mode": request.mode,
+                "mode": req.mode,
                 "strategy": strategy.name,
             },
             metrics_warning=metrics_warnings[0] if metrics_warnings else None,
@@ -556,12 +565,27 @@ async def improve_prompt(request: ImprovePromptRequest, http_request: Request):
     except asyncio.TimeoutError:
         logger.critical(
             f"Strategy {strategy.name} timed out after {STRATEGY_TIMEOUT_SECONDS}s | "
-            f"idea_length: {len(request.idea)}"
+            f"idea_length: {len(req.idea)}"
         )
-        raise HTTPException(
-            status_code=504,  # Gateway Timeout
-            detail="Prompt improvement took too long. Please try with a shorter prompt."
-        ) from None
+        return JSONResponse(
+            status_code=504,
+            content={
+                "detail": "LLM provider request timed out. Please try again.",
+                "error_code": "llm_timeout",
+            },
+        )
+    except UpstreamLLMError as e:
+        logger.error(
+            "Upstream LLM error | error_type=%s http_status=%s error_code=%s strategy=%s",
+            type(e).__name__,
+            e.http_status,
+            e.error_code,
+            strategy.name,
+        )
+        return JSONResponse(
+            status_code=e.http_status,
+            content={"detail": e.public_detail, "error_code": e.error_code},
+        )
     except (ConnectionError, OSError) as e:
         logger.error(f"Connection/IO error during prompt improvement: {type(e).__name__}: {e}")
         raise HTTPException(
@@ -647,7 +671,8 @@ class EvaluateQualityResponse(BaseModel):
 
 
 @router.post("/evaluate-quality", response_model=EvaluateQualityResponse)
-async def evaluate_quality(request: EvaluateQualityRequest):
+@limiter.limit("60/minute")
+async def evaluate_quality(req: EvaluateQualityRequest, request: Request):
     """
     Evaluate output quality against v0.1 + v0.2 gates.
 
@@ -686,9 +711,9 @@ async def evaluate_quality(request: EvaluateQualityRequest):
     try:
         # Run quality gates
         report: GateReport = evaluate_output(
-            output_text=request.output,
-            template_id=request.template_id,
-            template_spec=request.template_spec
+            output_text=req.output,
+            template_id=req.template_id,
+            template_spec=req.template_spec
         )
 
         # Build gates dict for response (only v0.1 and v0.2 gates)
@@ -718,7 +743,7 @@ async def evaluate_quality(request: EvaluateQualityRequest):
         # Custom business logic errors
         logger.error(
             f"Quality gate error: {type(e).__name__} | "
-            f"template_id={request.template_id} | "
+            f"template_id={req.template_id} | "
             f"message={str(e)}"
         )
         raise  # Global handler will convert to 500
@@ -728,9 +753,9 @@ async def evaluate_quality(request: EvaluateQualityRequest):
         missing_key = str(e) if e else "unknown"
         logger.warning(
             f"Quality gate key error: KeyError | "
-            f"template_id={request.template_id} | "
+            f"template_id={req.template_id} | "
             f"missing_key={missing_key} | "
-            f"output_length={len(request.output)}"
+            f"output_length={len(req.output)}"
         )
         raise  # Global handler will convert to 400
 
@@ -738,7 +763,7 @@ async def evaluate_quality(request: EvaluateQualityRequest):
         # Internal quality gate errors
         logger.error(
             f"Internal quality gate error: {type(e).__name__}: {e} | "
-            f"template_id={request.template_id}",
+            f"template_id={req.template_id}",
             exc_info=True
         )
         raise  # Global handler will convert to 500

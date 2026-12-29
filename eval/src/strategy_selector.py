@@ -3,10 +3,11 @@ import json
 import logging
 from pathlib import Path
 
+from hemdov.domain.services.complexity_analyzer import ComplexityAnalyzer, ComplexityLevel
 from hemdov.domain.services.knn_provider import KNNProvider
 from hemdov.domain.services.llm_protocol import LLMClient
 
-from .complexity_analyzer import ComplexityAnalyzer, ComplexityLevel
+from eval.src.dspy_prompt_improver_fewshot import CompilationError
 from .strategies.base import PromptImproverStrategy
 from .strategies.complex_strategy import ComplexStrategy
 from .strategies.moderate_strategy import ModerateStrategy
@@ -42,6 +43,7 @@ class StrategySelector:
         fewshot_k: int = 3,
         use_nlac: bool = False,
         llm_client: LLMClient | None = None,
+        complex_enabled: bool = False,
     ):
         """
         Initialize strategy selector.
@@ -52,9 +54,7 @@ class StrategySelector:
             fewshot_k: Number of neighbors for KNNFewShot
             use_nlac: Whether to use NLaC strategy (default: False for backward compatibility)
             llm_client: Optional LLM client for NLaC advanced features
-
-        Raises:
-            RuntimeError: If ComplexStrategy initialization fails
+            complex_enabled: Whether to initialize ComplexStrategy (default: False)
         """
         # Initialize degradation flags
         self._degradation_flags = {
@@ -73,18 +73,14 @@ class StrategySelector:
             if catalog_path.exists():
                 try:
                     knn_provider = KNNProvider(catalog_path=catalog_path, k=3)
-                    logger = __import__("logging").getLogger(__name__)
                     logger.info(f"KNNProvider initialized with catalog: {catalog_path}")
                 except (FileNotFoundError, PermissionError) as e:
-                    logger = __import__("logging").getLogger(__name__)
                     logger.warning(f"KNNProvider file error: {type(e).__name__}: {e}")
                     self._degradation_flags["knn_disabled"] = True
                 except (json.JSONDecodeError, ValueError, KeyError) as e:
-                    logger = __import__("logging").getLogger(__name__)
                     logger.error(f"KNNProvider catalog parsing error: {type(e).__name__}: {e}")
                     self._degradation_flags["knn_disabled"] = True
             else:
-                logger = __import__("logging").getLogger(__name__)
                 logger.warning(
                     f"ComponentCatalog not found at {catalog_path}, continuing without KNN"
                 )
@@ -93,7 +89,6 @@ class StrategySelector:
                 llm_client=llm_client,
                 knn_provider=knn_provider
             )
-            logger = __import__("logging").getLogger(__name__)
             logger.info("NLaC strategy enabled - using unified NLaC pipeline")
             return  # Skip legacy strategy initialization
 
@@ -101,29 +96,36 @@ class StrategySelector:
         self.simple_strategy = SimpleStrategy(max_length=800)
         self.moderate_strategy = ModerateStrategy(max_length=2000)
 
-        # ComplexStrategy may fail if trainset not available - log but continue
-        try:
-            self.complex_strategy = ComplexStrategy(
-                max_length=5000,
-                trainset_path=trainset_path,
-                compiled_path=compiled_path,
-                k=fewshot_k
-            )
-            self._complex_available = True
-        except (FileNotFoundError, PermissionError) as e:
-            import logging
-            logger = logging.getLogger(__name__)
-            logger.warning(f"ComplexStrategy file unavailable: {type(e).__name__}")
-            self._degradation_flags["complex_strategy_disabled"] = True
+        # ComplexStrategy is frozen off unless explicitly enabled.
+        if not complex_enabled:
             self.complex_strategy = None
             self._complex_available = False
-        except (json.JSONDecodeError, ValueError) as e:
-            import logging
-            logger = logging.getLogger(__name__)
-            logger.warning(f"ComplexStrategy data invalid: {type(e).__name__}")
             self._degradation_flags["complex_strategy_disabled"] = True
-            self.complex_strategy = None
-            self._complex_available = False
+            logger.info("ComplexStrategy disabled (complex_enabled=False); using ModerateStrategy fallback")
+        else:
+            # ComplexStrategy may fail if trainset not available - log but continue
+            try:
+                self.complex_strategy = ComplexStrategy(
+                    max_length=5000,
+                    trainset_path=trainset_path,
+                    compiled_path=compiled_path,
+                    k=fewshot_k
+                )
+                self._complex_available = True
+            except (
+                FileNotFoundError,
+                PermissionError,
+                OSError,
+                json.JSONDecodeError,
+                ValueError,
+                KeyError,
+                RuntimeError,
+                CompilationError,
+            ) as e:
+                logger.warning(f"ComplexStrategy unavailable: {type(e).__name__}: {e}")
+                self._degradation_flags["complex_strategy_disabled"] = True
+                self.complex_strategy = None
+                self._complex_available = False
 
     def select(
         self,
@@ -169,8 +171,6 @@ class StrategySelector:
             if self._complex_available:
                 return self.complex_strategy
             else:
-                import logging
-                logger = logging.getLogger(__name__)
                 logger.warning("ComplexStrategy unavailable, using ModerateStrategy fallback")
                 return self.moderate_strategy
 

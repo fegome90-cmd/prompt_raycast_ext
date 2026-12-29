@@ -1,8 +1,13 @@
 # eval/src/strategies/complex_strategy.py
+import json
 import logging
 from pathlib import Path
 
 import dspy
+from dspy.utils.exceptions import AdapterParseError
+
+from eval.src.dspy_prompt_improver_fewshot import CompilationError
+from hemdov.domain.errors import LLMIncompleteResponseError, UpstreamLLMError
 
 from .base import PromptImproverStrategy
 
@@ -51,17 +56,30 @@ class ComplexStrategy(PromptImproverStrategy):
             fallback_to_zeroshot=False  # Require few-shot for complex inputs
         )
 
-        # Compile if trainset is available
-        if trainset_path and Path(trainset_path).exists():
-            try:
-                trainset = load_trainset(trainset_path)
-                self.improver.compile(trainset, k=k)
-                logger.info(f"ComplexStrategy compiled with k={k}, trainset size={len(trainset)}")
-            except Exception as e:
-                logger.error(f"Failed to compile ComplexStrategy: {e}")
-                raise RuntimeError(f"Few-shot compilation failed: {e}") from e
-        else:
-            logger.warning(f"ComplexStrategy: trainset not found at {trainset_path}, using uncompiled mode")
+        # Require a trainset and compile the few-shot module.
+        if not trainset_path or not Path(trainset_path).exists():
+            raise FileNotFoundError(f"Few-shot trainset not found: {trainset_path}")
+
+        try:
+            trainset = load_trainset(trainset_path)
+            self.improver.compile(trainset, k=k)
+            if not (
+                self.improver._compiled is True
+                and self.improver.compiled_improver is not None
+            ):
+                raise CompilationError("Few-shot compilation produced no compiled module.")
+            logger.info(f"ComplexStrategy compiled with k={k}, trainset size={len(trainset)}")
+        except (
+            OSError,
+            json.JSONDecodeError,
+            ValueError,
+            KeyError,
+            TypeError,
+            RuntimeError,
+            CompilationError,
+        ) as e:
+            logger.error(f"Failed to compile ComplexStrategy: {e}")
+            raise CompilationError(f"Few-shot compilation failed: {e}") from e
 
     def improve(self, original_idea: str, context: str) -> dspy.Prediction:
         """
@@ -82,8 +100,18 @@ class ComplexStrategy(PromptImproverStrategy):
         # Input validation
         self._validate_inputs(original_idea, context)
 
+        if not (
+            self.improver._compiled is True
+            and self.improver.compiled_improver is not None
+        ):
+            raise CompilationError("Few-shot module is not compiled.")
+
         try:
             result = self.improver(original_idea=original_idea, context=context)
+        except UpstreamLLMError:
+            raise
+        except AdapterParseError:
+            raise LLMIncompleteResponseError("LLM provider returned an incomplete response.") from None
         except Exception as e:
             logger.error(f"DSPy KNNFewShot error in ComplexStrategy: {e}")
             raise RuntimeError(f"DSPy PromptImprover failed: {e}") from e

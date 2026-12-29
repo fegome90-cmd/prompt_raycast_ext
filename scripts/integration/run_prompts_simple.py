@@ -50,7 +50,7 @@ def main():
         health = requests.get("http://localhost:8001/health", timeout=5)
         if health.status_code == 200:
             print("✅ Backend online\n")
-    except:
+    except requests.RequestException:
         print("❌ Backend offline. Inicia: python main.py\n")
         return
 

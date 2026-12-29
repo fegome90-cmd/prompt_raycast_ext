@@ -6,15 +6,6 @@
 import { describe, it, expect } from "vitest";
 import { callOllamaChat, ollamaHealthCheckChat, type OllamaMessage } from "../ollamaChat";
 
-// Helper to check if Ollama is running
-async function isOllamaAvailable(): Promise<boolean> {
-  const health = await ollamaHealthCheckChat({
-    baseUrl: "http://localhost:11434",
-    timeoutMs: 2000,
-  });
-  return health.ok;
-}
-
 describe("ollamaChat - Integration Tests", () => {
   describe.skip("with Ollama running (requires Ollama service)", () => {
     const defaultOptions = {
@@ -91,7 +82,7 @@ describe("ollamaChat - Integration Tests", () => {
     });
   });
 
-  describe("ollamaHealthCheckChat", () => {
+  describe.skipIf(process.env.RUN_LIVE_TESTS !== "1")("ollamaHealthCheckChat", () => {
     it("should return ok: true when Ollama is running", async () => {
       const health = await ollamaHealthCheckChat({
         baseUrl: "http://localhost:11434",

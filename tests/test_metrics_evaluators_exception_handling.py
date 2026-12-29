@@ -37,13 +37,13 @@ def test_invalid_framework_logs_warning(caplog):
     ), "Expected warning log for invalid framework"
 
     # Verify it defaulted to CHAIN_OF_THOUGHT
-    from hemdov.domain.metrics.dimensions import FrameworkType
+    from hemdov.domain.enums import FrameworkType
     assert metrics.framework == FrameworkType.CHAIN_OF_THOUGHT
 
 
 def test_valid_framework_parses_correctly():
     """Test that valid framework strings parse correctly."""
-    from hemdov.domain.metrics.dimensions import FrameworkType
+    from hemdov.domain.enums import FrameworkType
 
     for framework_val in [f.value for f in FrameworkType]:
         result = PromptImprovementResult(

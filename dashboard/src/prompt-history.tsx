@@ -1,7 +1,8 @@
-import { Action, ActionPanel, Detail, List } from "@raycast/api";
-import { getPromptById, getPromptHistory, formatTimestamp, clearHistory } from "./core/promptStorage";
+import { Action, ActionPanel, List } from "@raycast/api";
+import { getPromptHistory, formatTimestamp, clearHistory } from "./core/promptStorage";
 import { Typography } from "./core/design/typography";
 import { ToastHelper } from "./core/design/toast";
+import { PromptHistoryDetail } from "./prompt-history-detail";
 import type { PromptEntry } from "./core/promptStorage";
 import React from "react";
 
@@ -95,13 +96,13 @@ function PromptHistoryList({
           subtitle={`${formatTimestamp(entry.timestamp)} • ${entry.inputLength} → ${entry.prompt.length} chars`}
           accessories={[
             {
-              text: entry.source === "dspy" ? "DSPy" : "Ollama",
+              text: entry.source === "dspy" ? "Backend" : entry.source === "ollama" ? "Ollama" : "Unknown",
               icon: entry.source === "dspy" ? "⤒" : "○",
             },
-            ...(entry.meta?.confidence
+            ...(entry.meta?.confidence != null
               ? [
                   {
-                    text: `${Math.round(entry.meta.confidence)}%`,
+                    text: `${Math.round(entry.meta.confidence * 100)}%`,
                     icon: Typography.confidenceIcon(entry.meta.confidence),
                   },
                 ]
@@ -116,31 +117,12 @@ function PromptHistoryList({
                   shortcut={{ modifiers: ["cmd"], key: "c" }}
                 />
 
-                <Action
+                <Action.Push
                   title="View Details"
                   shortcut={{ modifiers: ["cmd", "shift"], key: "v" }}
-                  onAction={async () => {
-                    const details = buildPromptDetail(entry);
-                    // In a real implementation, you'd navigate to a detail view
-                    // For now, just copy with metadata
-                    const withMetadata = [
-                      `# Improved Prompt`,
-                      ``,
-                      entry.prompt,
-                      ``,
-                      `---`,
-                      `**Generated:** ${formatTimestamp(entry.timestamp)}`,
-                      `**Engine:** ${entry.source === "dspy" ? "DSPy + Haiku" : "Ollama"}`,
-                      entry.meta?.confidence ? `**Confidence:** ${Math.round(entry.meta.confidence)}%` : "",
-                      entry.preset ? `**Preset:** ${entry.preset}` : "",
-                    ]
-                      .filter(Boolean)
-                      .join("\n");
-
-                    // Show in a toast for now (could be a detail view)
-                    await ToastHelper.success("Prompt copied with metadata", "Paste to view full details");
-                  }}
+                  target={<PromptHistoryDetail entry={entry} />}
                 />
+                <Action.Paste title="Paste Prompt" content={entry.prompt} />
               </ActionPanel.Section>
             </ActionPanel>
           }
@@ -148,45 +130,4 @@ function PromptHistoryList({
       ))}
     </>
   );
-}
-
-function buildPromptDetail(entry: PromptEntry): string {
-  const sections: string[] = [];
-
-  sections.push("## Improved Prompt");
-  sections.push("", "```text", entry.prompt, "```");
-
-  if (entry.meta?.clarifyingQuestions?.length || entry.meta?.assumptions?.length) {
-    sections.push("", "---", "");
-
-    if (entry.meta.clarifyingQuestions?.length) {
-      sections.push("### Clarifying Questions", "");
-      entry.meta.clarifyingQuestions.forEach((q) => {
-        sections.push(`- ${q}`);
-      });
-    }
-
-    if (entry.meta.assumptions?.length) {
-      sections.push("", "### Assumptions", "");
-      entry.meta.assumptions.forEach((a) => {
-        sections.push(`- ${a}`);
-      });
-    }
-  }
-
-  sections.push("", "---", "");
-  sections.push(`**Generated:** ${new Date(entry.timestamp).toLocaleString()}`);
-  sections.push(`**Engine:** ${entry.source === "dspy" ? "DSPy + Haiku" : "Ollama"}`);
-  sections.push(`**Input Length:** ${entry.inputLength} characters`);
-  sections.push(`**Output Length:** ${entry.prompt.length} characters`);
-
-  if (entry.meta?.confidence) {
-    sections.push(`**Confidence:** ${Math.round(entry.meta.confidence)}%`);
-  }
-
-  if (entry.preset) {
-    sections.push(`**Preset:** ${entry.preset}`);
-  }
-
-  return sections.join("\n");
 }

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { callOllamaChat } from "./ollamaChat";
-import { improvePromptWithDSPy, createDSPyClient } from "./dspyPromptImprover";
+import { createDSPyClient, DSPyBackendError, isBackendReady, type DSPyHealth } from "./dspyPromptImprover";
 import { extractFirstJsonObject } from "./jsonExtractor";
 
 export type ImprovePromptOptions = {
@@ -15,6 +15,27 @@ export type ImprovePromptOptions = {
 };
 
 export type ImprovePromptPreset = "default" | "specific" | "structured" | "coding";
+
+export type DSPyFailureReason =
+  | "dspy_health_check_failed"
+  | "dspy_not_ready"
+  | "dspy_request_failed"
+  | "dspy_unavailable";
+
+export type ImprovePromptMetadata = {
+  usedExtraction: boolean;
+  usedRepair: boolean;
+  attempt: 1 | 2;
+  extractionMethod?: string;
+  latencyMs: number;
+  backend: "dspy" | "ollama";
+  reportedMode?: "legacy" | "nlac";
+  reportedStrategy?: string;
+  reportedBackend?: string;
+  degradationFlags?: Record<string, boolean>;
+  metricsWarning?: string;
+  reportedComplexity?: string;
+};
 
 export class ImprovePromptError extends Error {
   constructor(
@@ -75,107 +96,140 @@ const improvePromptSchemaZod = z
  */
 export async function improvePromptWithHybrid(args: {
   rawInput: string;
+  context?: string;
   preset: ImprovePromptPreset;
   options: ImprovePromptOptions;
   enableDSPyFallback?: boolean; // New option to control DSPy usage
 }): Promise<
-  z.infer<typeof improvePromptSchemaZod> & {
-    _metadata?: {
-      usedExtraction: boolean;
-      usedRepair: boolean;
-      attempt: 1 | 2;
-      extractionMethod?: string;
-      latencyMs: number;
-      backend: "dspy" | "ollama"; // Track which backend was used
-    };
+  Omit<z.infer<typeof improvePromptSchemaZod>, "confidence"> & {
+    confidence?: number;
+    _metadata?: ImprovePromptMetadata;
   }
 > {
   const dspyRequired = args.enableDSPyFallback === false;
+  const mode = args.options.mode ?? "legacy";
   const dspyFailureMeta = {
     wrapper: {
       attempt: 1 as const,
       usedRepair: false,
       usedExtraction: false,
-      failureReason: "dspy_unavailable",
+      failureReason: "dspy_unavailable" as DSPyFailureReason,
       latencyMs: 0,
     },
   };
 
+  const dspyBaseUrl = args.options.dspyBaseUrl ?? "http://localhost:8001";
+  console.log(`[improvePromptWithDSPy] Creating DSPy client with baseUrl: ${dspyBaseUrl}`);
+
+  const dspyClient = createDSPyClient({
+    baseUrl: dspyBaseUrl,
+    // ⚡ INVARIANT: DSPy timeout MUST fall back to frontend timeout (preferences.timeoutMs)
+    //
+    // This fallback pattern enforces the invariant that BOTH timeoutMs and dspyTimeoutMs
+    // must use the same value from preferences.timeoutMs (120s default).
+    //
+    // See: promptify-quick.tsx:272-286 for the full invariant explanation
+    // See: dashboard/src/core/config/defaults.ts:58-80 for 3-layer sync (frontend→config→backend)
+    //
+    // ⚡ DO NOT change to: config.dspy.timeoutMs - would break 3-layer sync and cause AbortError
+    // ⚡ DO NOT remove this fallback - it ensures DSPy uses the same timeout as Ollama
+    timeoutMs: args.options.dspyTimeoutMs ?? args.options.timeoutMs,
+  });
+
+  console.log(`[improvePromptWithDSPy] Calling healthCheck...`);
+
+  let health: DSPyHealth;
   try {
-    const dspyBaseUrl = args.options.dspyBaseUrl ?? "http://localhost:8000";
-    console.log(`[improvePromptWithDSPy] Creating DSPy client with baseUrl: ${dspyBaseUrl}`);
-
-    const dspyClient = createDSPyClient({
-      baseUrl: dspyBaseUrl,
-      // ⚡ INVARIANT: DSPy timeout MUST fall back to frontend timeout (preferences.timeoutMs)
-      //
-      // This fallback pattern enforces the invariant that BOTH timeoutMs and dspyTimeoutMs
-      // must use the same value from preferences.timeoutMs (120s default).
-      //
-      // See: promptify-quick.tsx:272-286 for the full invariant explanation
-      // See: dashboard/src/core/config/defaults.ts:58-80 for 3-layer sync (frontend→config→backend)
-      //
-      // ⚡ DO NOT change to: config.dspy.timeoutMs - would break 3-layer sync and cause AbortError
-      // ⚡ DO NOT remove this fallback - it ensures DSPy uses the same timeout as Ollama
-      timeoutMs: args.options.dspyTimeoutMs ?? args.options.timeoutMs,
-    });
-
-    console.log(`[improvePromptWithDSPy] Calling healthCheck...`);
-
-    // Check if DSPy backend is available
-    const health = await dspyClient.healthCheck();
-    if (health.status === "healthy" && health.dspy_configured) {
-      const startTime = Date.now();
-
-      // Call DSPy backend
-      const dspyResult = await dspyClient.improvePrompt({
-        idea: args.rawInput,
-        context: "", // Could be added as parameter in future
-        mode: args.options.mode,
-      });
-
-      const latencyMs = Date.now() - startTime;
-
-      // Convert DSPy result to match existing schema
-      return {
-        improved_prompt: dspyResult.improved_prompt,
-        clarifying_questions: [], // DSPy doesn't provide these yet
-        assumptions: [], // DSPy doesn't provide these yet
-        confidence: dspyResult.confidence, // Zod schema guarantees non-null (default 0.8)
-        _metadata: {
-          usedExtraction: false,
-          usedRepair: false,
-          attempt: 1,
-          latencyMs,
-          backend: "dspy",
-        },
-      };
-    }
-
-    if (dspyRequired) {
-      throw new ImprovePromptError("DSPy backend not available", undefined, dspyFailureMeta);
-    }
+    health = await dspyClient.healthCheck();
   } catch (error) {
-    console.error("[improvePromptWithDSPy] DSPy call failed:", error);
-    console.error("[improvePromptWithDSPy] Error details:", {
-      name: error instanceof Error ? error.name : "unknown",
-      message: error instanceof Error ? error.message : String(error),
-      cause: error instanceof Error && error.cause ? error.cause : "no cause",
-      isImprovePromptError: error instanceof ImprovePromptError,
-    });
-
+    const backendError = asDSPyBackendError(error);
+    console.error("[improvePromptWithDSPy] DSPy health check failed:", backendError.message);
     if (dspyRequired) {
-      if (error instanceof ImprovePromptError) {
-        throw error;
-      }
-      throw new ImprovePromptError("DSPy backend not available", error, dspyFailureMeta);
+      throw new ImprovePromptError(backendError.message, backendError, {
+        wrapper: { ...dspyFailureMeta.wrapper, failureReason: "dspy_health_check_failed" },
+      });
     }
-    console.warn("DSPy backend not available, falling back to Ollama:", error);
-    // Fall through to Ollama implementation
+    console.warn("DSPy backend not available, falling back to Ollama:", backendError);
+    return improvePromptWithOllama(args);
+  }
+
+  if (health.status === "healthy" && isBackendReady(health, mode)) {
+    const startTime = Date.now();
+
+    let dspyResult: Awaited<ReturnType<typeof dspyClient.improvePrompt>>;
+    try {
+      dspyResult = await dspyClient.improvePrompt({
+        idea: args.rawInput,
+        context: args.context ?? "",
+        mode,
+      });
+    } catch (error) {
+      const backendError = asDSPyBackendError(error);
+      console.error("[improvePromptWithDSPy] DSPy request failed:", backendError.message);
+      if (dspyRequired) {
+        throw new ImprovePromptError(backendError.message, backendError, {
+          wrapper: { ...dspyFailureMeta.wrapper, failureReason: "dspy_request_failed" },
+        });
+      }
+      console.warn("DSPy backend not available, falling back to Ollama:", backendError);
+      return improvePromptWithOllama(args);
+    }
+
+    const latencyMs = Date.now() - startTime;
+
+    const reportedMode = dspyResult.strategy_meta?.mode;
+    const reportedComplexity = dspyResult.strategy_meta?.complexity ?? undefined;
+    const metricsWarning =
+      dspyResult.metrics_warning && dspyResult.metrics_warning.trim().length > 0
+        ? dspyResult.metrics_warning
+        : undefined;
+    // Preserve existing response metadata; missing mode remains unknown.
+    // Convert DSPy result to match existing schema
+    return {
+      improved_prompt: dspyResult.improved_prompt,
+      clarifying_questions: [], // DSPy doesn't provide these yet
+      assumptions: [], // DSPy doesn't provide these yet
+      confidence: dspyResult.confidence,
+      _metadata: {
+        usedExtraction: false,
+        usedRepair: false,
+        attempt: 1,
+        latencyMs,
+        backend: "dspy",
+        reportedMode: reportedMode === "legacy" || reportedMode === "nlac" ? reportedMode : undefined,
+        reportedStrategy: dspyResult.strategy ?? undefined,
+        reportedBackend: dspyResult.backend ?? undefined,
+        degradationFlags: dspyResult.degradation_flags,
+        metricsWarning,
+        reportedComplexity,
+      },
+    };
+  }
+
+  if (dspyRequired) {
+    if (health.status !== "healthy") {
+      throw new ImprovePromptError(
+        "Backend health is degraded.",
+        new DSPyBackendError(`Backend health is ${health.status}.`, "http"),
+        { wrapper: { ...dspyFailureMeta.wrapper, failureReason: "dspy_health_check_failed" } },
+      );
+    }
+    const modeMsg =
+      mode === "nlac" ? "NLaC unavailable on the backend." : "Legacy model not configured on the backend.";
+    throw new ImprovePromptError(modeMsg, new DSPyBackendError(modeMsg, "not_ready"), {
+      wrapper: { ...dspyFailureMeta.wrapper, failureReason: "dspy_not_ready" },
+    });
   }
 
   // Fallback to original Ollama implementation
   return improvePromptWithOllama(args);
+}
+
+function asDSPyBackendError(error: unknown): DSPyBackendError {
+  if (error instanceof DSPyBackendError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  const kind = error instanceof Error && error.name === "AbortError" ? "timeout" : "network";
+  return new DSPyBackendError(message, kind, undefined, undefined, undefined, error);
 }
 
 /**
@@ -187,14 +241,7 @@ export async function improvePromptWithOllama(args: {
   options: ImprovePromptOptions;
 }): Promise<
   z.infer<typeof improvePromptSchemaZod> & {
-    _metadata?: {
-      usedExtraction: boolean;
-      usedRepair: boolean;
-      attempt: 1 | 2;
-      extractionMethod?: string;
-      latencyMs: number;
-      backend: "dspy" | "ollama";
-    };
+    _metadata?: ImprovePromptMetadata;
   }
 > {
   try {

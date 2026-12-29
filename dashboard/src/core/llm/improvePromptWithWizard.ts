@@ -28,6 +28,50 @@ interface NLaCAnalysis {
   confidence: number;
 }
 
+// Match the existing ImprovePromptRequest.context limit; never truncate an answer.
+const MAX_CONTEXT_CODEPOINTS = 5000;
+const pendingWizardSessions = new Set<string>();
+
+function clarificationContext(session: ChatSession, additionalAnswer?: string): string {
+  const clarifications = session.messages
+    .slice(1)
+    .filter((message) => message.role === "user" && message.content.trim().length > 0)
+    .map((message) => message.content);
+  if (additionalAnswer?.trim()) clarifications.push(additionalAnswer);
+  const context = clarifications.length ? JSON.stringify({ clarifications }) : "";
+  if ([...context].length > MAX_CONTEXT_CODEPOINTS) {
+    throw new Error("Clarifications exceed the backend context limit. Shorten your response.");
+  }
+  return context;
+}
+
+async function generateFinalPrompt(
+  session: ChatSession,
+  options: Omit<WizardOptions, "rawInput" | "wizardMode" | "maxWizardTurns">,
+): Promise<{ session: ChatSession; prompt: string }> {
+  const result = await improvePromptWithHybrid({
+    rawInput: session.inputContext.originalInput,
+    context: clarificationContext(session),
+    preset: session.inputContext.preset as ImprovePromptPreset,
+    options: {
+      baseUrl: options.baseUrl,
+      model: options.model,
+      timeoutMs: options.dspyTimeoutMs,
+      temperature: options.temperature,
+      systemPattern: options.systemPattern,
+      dspyBaseUrl: options.dspyBaseUrl,
+      dspyTimeoutMs: options.dspyTimeoutMs,
+      mode: "legacy",
+    },
+    enableDSPyFallback: false,
+  });
+  const completedSession = await SessionManager.appendAssistantMessage(session.id, result.improved_prompt, {
+    isAmbiguous: false,
+    confidence: result.confidence,
+  });
+  return { session: completedSession, prompt: result.improved_prompt };
+}
+
 export async function improvePromptWithWizard(options: WizardOptions): Promise<{
   session: ChatSession;
   isComplete: boolean;
@@ -46,33 +90,11 @@ export async function improvePromptWithWizard(options: WizardOptions): Promise<{
     nlacAnalysis,
   );
 
-  // Step 3: If wizard disabled, generate directly
+  // Step 3: If wizard disabled, generate directly.
   if (!session.wizard.enabled) {
     try {
-      const result = await improvePromptWithHybrid({
-        rawInput: options.rawInput,
-        preset: options.preset,
-        options: {
-          baseUrl: options.baseUrl,
-          model: options.model,
-          timeoutMs: options.dspyTimeoutMs,
-          temperature: options.temperature,
-          systemPattern: options.systemPattern,
-          dspyBaseUrl: options.dspyBaseUrl,
-          dspyTimeoutMs: options.dspyTimeoutMs,
-        },
-      });
-
-      await SessionManager.appendAssistantMessage(session.id, result.improved_prompt, {
-        isAmbiguous: false,
-        confidence: result.confidence,
-      });
-
-      const updatedSession = await SessionManager.getSession(session.id);
-      if (!updatedSession) {
-        throw new Error(`Session ${session.id} was lost from cache`);
-      }
-      return { session: updatedSession, isComplete: true, needsClarification: false };
+      const result = await generateFinalPrompt(session, options);
+      return { session: result.session, isComplete: true, needsClarification: false };
     } catch (error) {
       await SessionManager.deleteSession(session.id);
       throw error;
@@ -104,71 +126,46 @@ export async function continueWizard(
   userResponse: string,
   options: Omit<WizardOptions, "rawInput" | "wizardMode" | "maxWizardTurns">,
 ): Promise<{ session: ChatSession; isComplete: boolean; prompt?: string }> {
-  const session = await SessionManager.getSession(sessionId);
-  if (!session) throw new Error("Session not found");
-
-  // Validate response length
-  const trimmedResponse = userResponse.trim();
-  if (trimmedResponse.length > 0 && trimmedResponse.length < 3) {
-    throw new Error("Response too short - please provide more details or press Enter to skip");
-  }
-
-  // Don't count empty responses as turns (user is skipping)
-  const isSkipping = trimmedResponse === "";
-  if (!isSkipping) {
-    await SessionManager.appendUserMessage(sessionId, userResponse);
-  }
-
-  if (SessionManager.shouldContinueWizard(session)) {
-    const followUp = ["What specific details can you provide?"];
-    await SessionManager.appendAssistantMessage(session.id, followUp.join("\n"), {
-      confidence: 0.5,
-      isAmbiguous: true,
-    });
-
-    const updatedSession = await SessionManager.getSession(session.id);
-    if (!updatedSession) {
-      throw new Error(`Session ${session.id} was lost from cache`);
-    }
-    return { session: updatedSession, isComplete: false };
-  }
-
-  // Generate final prompt
+  if (pendingWizardSessions.has(sessionId)) throw new Error("Conversation already in progress");
+  pendingWizardSessions.add(sessionId);
   try {
-    const result = await improvePromptWithHybrid({
-      rawInput: session.inputContext.originalInput,
-      preset: session.inputContext.preset as ImprovePromptPreset,
-      options: {
-        baseUrl: options.baseUrl,
-        model: options.model,
-        timeoutMs: options.dspyTimeoutMs,
-        temperature: options.temperature,
-        systemPattern: options.systemPattern,
-        dspyBaseUrl: options.dspyBaseUrl,
-        dspyTimeoutMs: options.dspyTimeoutMs,
-      },
-    });
+    let session = await SessionManager.getSession(sessionId);
+    if (!session) throw new Error("Session not found");
+    if (session.wizard.resolved) throw new Error("Conversation is already complete.");
 
-    await SessionManager.appendAssistantMessage(sessionId, result.improved_prompt, {
-      isAmbiguous: false,
-      confidence: result.confidence,
-    });
-
-    await SessionManager.completeWizard(sessionId);
-
-    const finalSession = await SessionManager.getSession(sessionId);
-    if (!finalSession) {
-      throw new Error(`Session ${sessionId} was lost from cache`);
+    const trimmedResponse = userResponse.trim();
+    if (trimmedResponse.length > 0 && trimmedResponse.length < 3) {
+      throw new Error("Response too short - please provide more details or press Enter to skip");
     }
 
-    return {
-      session: finalSession,
-      isComplete: true,
-      prompt: result.improved_prompt,
-    };
-  } catch (error) {
-    await SessionManager.deleteSession(sessionId);
-    throw error;
+    const isSkipping = trimmedResponse === "";
+    if (!isSkipping) {
+      if (!SessionManager.shouldContinueWizard(session)) {
+        throw new Error("The clarification limit is reached. Generate using the saved answers.");
+      }
+      // Validate the exact prospective wire context before committing the new answer.
+      clarificationContext(session, userResponse);
+      session = await SessionManager.appendUserMessage(sessionId, userResponse);
+    }
+
+    if (!isSkipping && SessionManager.shouldContinueWizard(session)) {
+      const updatedSession = await SessionManager.appendAssistantMessage(
+        session.id,
+        "What specific details can you provide?",
+        {
+          confidence: 0.5,
+          isAmbiguous: true,
+        },
+      );
+      return { session: updatedSession, isComplete: false };
+    }
+
+    // Skip or a reached turn limit: make exactly one final backend request.
+    // A failure keeps the saved user answers and leaves the wizard unresolved.
+    const result = await generateFinalPrompt(session, options);
+    return { session: result.session, isComplete: true, prompt: result.prompt };
+  } finally {
+    pendingWizardSessions.delete(sessionId);
   }
 }
 

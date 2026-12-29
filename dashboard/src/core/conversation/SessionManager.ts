@@ -6,7 +6,6 @@ import { Mutex } from "async-mutex";
 import type { ChatSession, ChatMessage, WizardMode, IntentType, ComplexityLevel } from "./types";
 
 const SESSIONS_DIR = join(homedir(), ".raycast-prompt-improver", "sessions");
-const MAX_SESSIONS = 10;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 class SessionCache {
@@ -124,7 +123,8 @@ export class SessionManager {
     return confidence >= 0.7 && complexity !== "COMPLEX" && intent !== "generate";
   }
 
-  private static calculateMaxTurns(baseMaxTurns: number, complexity?: ComplexityLevel): number {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  private static calculateMaxTurns(baseMaxTurns: number, _complexity?: ComplexityLevel): number {
     // Always use the user's configured maxTurns from preferences
     // Complexity is used in shouldEnableWizard() to decide IF wizard runs, not HOW LONG
     return baseMaxTurns;
@@ -146,9 +146,7 @@ export class SessionManager {
 
     if (session.wizard.enabled && !session.wizard.resolved) {
       session.wizard.config.currentTurn++;
-      if (session.wizard.config.currentTurn >= session.wizard.config.maxTurns) {
-        session.wizard.resolved = true;
-      }
+      // Reaching the turn limit permits generation, but does not mean it succeeded.
     }
 
     await sessionCache.set(session);
@@ -159,18 +157,26 @@ export class SessionManager {
   static async appendAssistantMessage(
     sessionId: string,
     content: string,
-    ambiguityInfo?: { isAmbiguous: boolean; confidence: number; intent?: IntentType; complexity?: ComplexityLevel },
+    ambiguityInfo?: { isAmbiguous: boolean; confidence?: number; intent?: IntentType; complexity?: ComplexityLevel },
   ): Promise<ChatSession> {
     const session = await sessionCache.get(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
 
+    const reportedConfidence = ambiguityInfo?.confidence;
+    const validConfidence =
+      typeof reportedConfidence === "number" &&
+      Number.isFinite(reportedConfidence) &&
+      reportedConfidence >= 0 &&
+      reportedConfidence <= 1
+        ? reportedConfidence
+        : undefined;
     const message: ChatMessage = {
       role: "assistant",
       content,
       timestamp: Date.now(),
       metadata: {
         turnNumber: session.messages.length + 1,
-        confidence: ambiguityInfo?.confidence,
+        confidence: validConfidence,
         intent: ambiguityInfo?.intent,
         complexity: ambiguityInfo?.complexity,
       },
@@ -180,7 +186,7 @@ export class SessionManager {
     session.lastActivity = Date.now();
 
     if (ambiguityInfo) {
-      session.wizard.ambiguityScore = ambiguityInfo.confidence;
+      if (validConfidence !== undefined) session.wizard.ambiguityScore = validConfidence;
       session.wizard.resolved = !ambiguityInfo.isAmbiguous;
     }
 
@@ -215,10 +221,9 @@ export class SessionManager {
   }
 
   static extractFinalPrompt(session: ChatSession): string | null {
-    const lastAssistant = [...session.messages]
-      .reverse()
-      .find((msg) => msg.role === "assistant" && msg.content.startsWith("#"));
-    return lastAssistant?.content || null;
+    if (!session.wizard.resolved) return null;
+    const lastMessage = session.messages.at(-1);
+    return lastMessage?.role === "assistant" ? lastMessage.content : null;
   }
 
   static async getSession(sessionId: string): Promise<ChatSession | undefined> {

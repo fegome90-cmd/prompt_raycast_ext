@@ -96,7 +96,7 @@ async def test_anthropic_provider_in_main_lifespan_when_implemented():
     elif provider == "anthropic":
         lm = create_anthropic_adapter(
             model=settings.LLM_MODEL,
-            api_key=settings.ANTHROPIC_API_KEY or settings.HEMDOV_ANTHROPIC_API_KEY or settings.LLM_API_KEY,
+            api_key=settings.resolve_api_key("ANTHROPIC_API_KEY", "HEMDOV_ANTHROPIC_API_KEY", "LLM_API_KEY"),
             base_url=settings.LLM_BASE_URL,
             temperature=temp,
         )

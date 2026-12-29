@@ -128,7 +128,12 @@ class PromptImproverWithFewShot(dspy.Module):
         if metadata_path.exists():
             with open(metadata_path) as f:
                 metadata = json.load(f)
-            self._compiled = metadata.get('compiled', False)
+            # Metadata alone does not restore a compiled module; require the
+            # actual compiled improver to be present as well.
+            self._compiled = (
+                bool(metadata.get('compiled', False))
+                and self.compiled_improver is not None
+            )
             # Note: Actual compiled module needs to be recreated
             # by recompiling with the same trainset
 
@@ -221,12 +226,15 @@ class PromptImproverWithFewShot(dspy.Module):
                 original_idea=original_idea,
                 context=context
             )
-        else:
-            # Fallback to zero-shot
-            return self.base_improver.forward(
-                original_idea=original_idea,
-                context=context
+        if self.fallback_to_zeroshot is False:
+            raise CompilationError(
+                "Few-shot module is not compiled and zero-shot fallback is disabled."
             )
+        # Fallback to zero-shot
+        return self.base_improver.forward(
+            original_idea=original_idea,
+            context=context
+        )
 
 
 class CompilationError(Exception):

@@ -1,9 +1,8 @@
 # tests/test_strategy_selector.py
-from eval.src.complexity_analyzer import ComplexityLevel
-from eval.src.strategies.complex_strategy import ComplexStrategy
 from eval.src.strategies.moderate_strategy import ModerateStrategy
 from eval.src.strategies.simple_strategy import SimpleStrategy
 from eval.src.strategy_selector import StrategySelector
+from hemdov.domain.services.complexity_analyzer import ComplexityLevel
 
 
 def test_selector_returns_simple_for_short_input():
@@ -20,13 +19,14 @@ def test_selector_returns_moderate_for_medium_input():
     assert isinstance(strategy, ModerateStrategy)
 
 
-def test_selector_returns_complex_for_long_input():
-    """Test StrategySelector returns ComplexStrategy for long inputs."""
+def test_selector_falls_back_to_moderate_for_long_input_when_complex_disabled():
+    """Default selector freezes ComplexStrategy and routes long inputs to Moderate."""
     selector = StrategySelector()
-    long_input = "diseña una arquitectura de microservicios completa para una plataforma de e-commerce escalable " * 10
-    strategy = selector.select(long_input, "con alta disponibilidad y tolerancia a fallos")
-    # Will be ModerateStrategy if ComplexStrategy unavailable (no trainset)
-    assert isinstance(strategy, (ComplexStrategy, ModerateStrategy))
+    long_input = "a" * 310
+    assert len(long_input) > 305
+    strategy = selector.select(long_input, "")
+    assert isinstance(strategy, ModerateStrategy)
+    assert selector.get_degradation_flags()["complex_strategy_disabled"] is True
 
 
 def test_selector_validates_inputs():

@@ -21,7 +21,9 @@ tmp/
 
 # Environment
 .env
-.env.local
+.env.*
+!.env.example
+!.env.template
 
 # Python
 __pycache__/
@@ -36,13 +38,12 @@ mcp-server/
 # Git worktrees
 .worktrees/
 raycast_ext-worktrees/
-.env.backup*
 
 # Data analysis
 data-eval/
 
-# SQLite databases
-data/
+# SQLite databases (root data/ only; scripts/data/ and tests/data/ stay tracked)
+/data/
 
 # Local Claude plugin
 .claude/
@@ -54,3 +55,40 @@ data/
 coverage.json
 .backend.log
 .backend.pid
+.pi/
+_ctx/
+explore/
+
+# Secrets, keys & certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+secrets.json
+credentials.json
+.npmrc
+.pypirc
+id_rsa*
+id_ed25519*
+
+# Databases & SQLite sidecars
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+
+# Python tooling & runtime
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+dashboard/.npm/
+dashboard/coverage/
+.raycast-dev.pid
+.zcode/
+.zed/
+.trifecta/
+.pi-subagents/
+graphify-out/

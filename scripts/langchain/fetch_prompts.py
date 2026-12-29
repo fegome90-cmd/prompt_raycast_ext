@@ -80,15 +80,20 @@ class LangChainHubFetcher:
             raise ValueError(
                 "LANGSMITH_API_KEY not set. Set it as env var or pass to constructor."
             )
-        # Set both for compatibility
-        os.environ["LANGSMITH_API_KEY"] = self.api_key
-        os.environ["LANGCHAIN_API_KEY"] = self.api_key
 
-    def fetch_by_handles(self, handles: list[str]) -> list[dict]:
+    def fetch_by_handles(
+        self,
+        handles: list[str],
+        *,
+        authenticated: bool = False,
+    ) -> list[dict]:
         """Fetch prompts from LangChain Hub by handle.
 
         Args:
             handles: List of prompt handles (e.g., ["hwchase17/react", "hwchase17/openai-functions"])
+            authenticated: When True, pass the explicit API key to hub.pull for
+                authenticated requests. Defaults to False to preserve public Hub
+                fetch behavior without mutating the process environment.
 
         Returns:
             List of fetched prompts with metadata:
@@ -111,18 +116,28 @@ class LangChainHubFetcher:
             )
 
         results = []
+        saved_env = {
+            "LANGCHAIN_API_KEY": os.environ.get("LANGCHAIN_API_KEY"),
+            "LANGSMITH_API_KEY": os.environ.get("LANGSMITH_API_KEY"),
+        }
 
-        # Temporarily unset env vars to force hub to use public Hub API
-        langchain_key = os.environ.pop("LANGCHAIN_API_KEY", None)
-        langsmith_key = os.environ.pop("LANGSMITH_API_KEY", None)
+        # Default (public) fetches hide ambient credentials from hub.pull.
+        # Authenticated fetches pass the key explicitly instead.
+        if not authenticated:
+            os.environ.pop("LANGCHAIN_API_KEY", None)
+            os.environ.pop("LANGSMITH_API_KEY", None)
 
         try:
             for handle in handles:
                 try:
                     print(f"Fetching {handle}...")
-                    # Use hub.pull() to get prompt from LangChain Hub
-                    # With env vars unset, hub will use public Hub API
-                    prompt_data = hub.pull(handle)
+                    # Use hub.pull() to get prompt from LangChain Hub.
+                    # Public mode relies on env vars being unset; authenticated
+                    # mode passes the explicit key without touching os.environ.
+                    if authenticated:
+                        prompt_data = hub.pull(handle, api_key=self.api_key)
+                    else:
+                        prompt_data = hub.pull(handle)
 
                     # Extract prompt information using the helper function
                     # This handles PromptTemplate, ChatPromptTemplate, etc.
@@ -148,11 +163,12 @@ class LangChainHubFetcher:
                     print(f"  ✗ Failed to fetch {handle}: {e}")
                     continue
         finally:
-            # Restore environment variables
-            if langchain_key:
-                os.environ["LANGCHAIN_API_KEY"] = langchain_key
-            if langsmith_key:
-                os.environ["LANGSMITH_API_KEY"] = langsmith_key
+            # Restore the exact pre-call environment state
+            for key, value in saved_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
         return results
 
