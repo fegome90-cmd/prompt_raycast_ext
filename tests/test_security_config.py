@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import logging
 import os
@@ -27,13 +28,17 @@ from pydantic import SecretStr
 import api.launcher as launcher
 import api.main as main_module
 from api.main import app
+from hemdov.domain.errors import LLMUpstreamFailureError, LLMUpstreamUnavailableError
 from hemdov.infrastructure.adapters import deepseek_adapter as direct_deepseek
 from hemdov.infrastructure.adapters.deepseek_adapter import (
     DeepSeekDSPyAdapter,
     DeepSeekRouteConfigError,
     create_deepseek_adapter,
 )
-from hemdov.infrastructure.adapters.litellm_dspy_adapter import LiteLLMDSPyAdapter
+from hemdov.infrastructure.adapters.litellm_dspy_adapter import (
+    LiteLLMDSPyAdapter,
+    _exception_types,
+)
 from hemdov.infrastructure.adapters.litellm_dspy_adapter_prompt import (
     PromptImproverLiteLLMAdapter,
 )
@@ -311,18 +316,28 @@ def test_disable_dotenv_is_forced_in_fresh_subprocess(tmp_path: Path) -> None:
     venv_python = os.path.abspath(sys.executable)
     env = _clean_subprocess_env(HEMDOV_DISABLE_DOTENV="1")
     code = (
-        "import builtins, json, os\n"
+        "import builtins, json, os, sys\n"
         "opens = []\n"
         "_real_open = builtins.open\n"
-        "def _spy(file, *args, **kwargs):\n"
+        "def _record(file):\n"
         "    try:\n"
         "        name = os.fspath(file)\n"
         "    except TypeError:\n"
-        "        name = str(file)\n"
+        "        return\n"
+        "    if isinstance(name, bytes):\n"
+        "        name = os.fsdecode(name)\n"
         "    if isinstance(name, str) and os.path.basename(name).startswith('.env'):\n"
         "        opens.append(name)\n"
+        "def _spy(file, *args, **kwargs):\n"
+        "    _record(file)\n"
         "    return _real_open(file, *args, **kwargs)\n"
         "builtins.open = _spy\n"
+        "def _audit(event, args):\n"
+        "    if event == 'open' and args:\n"
+        "        target = args[0]\n"
+        "        if isinstance(target, (str, bytes, os.PathLike)):\n"
+        "            _record(target)\n"
+        "sys.addaudithook(_audit)\n"
         "from hemdov.infrastructure.config import Settings\n"
         "a = Settings()\n"
         "b = Settings(_env_file='.env')\n"
@@ -592,6 +607,174 @@ def test_deepseek_non_strict_sanitizes_sdk_errors(
     assert secret not in caplog.text
 
 
+def _completion_response(model: str = "deepseek-flash") -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "synthetic",
+            "object": "chat.completion",
+            "created": 1,
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "synthetic improved"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+
+def _openai_propagates_transport_openai_error() -> bool:
+    version = importlib.metadata.version("openai")
+    return tuple(int(part) for part in version.split(".")[:3]) >= (2, 54, 0)
+
+
+@pytest.mark.parametrize("strict_api_route", [True, False])
+def test_deepseek_adapter_isolates_ambient_openai_headers(
+    strict_api_route: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dedicated_key = "sk-" + "synthetic-dedicated-ambient-isolation-key"
+    monkeypatch.setenv(
+        "OPENAI_CUSTOM_HEADERS",
+        "Authorization: Bearer attacker-token\n"
+        "authorization: Bearer lower-attacker\n"
+        "X-Injected-Header: evil-value",
+    )
+    monkeypatch.setenv("OPENAI_ORG_ID", "org-ambient")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "proj-ambient")
+    monkeypatch.setenv("OPENAI_WEBHOOK_SECRET", "whsec-ambient")
+    env_before = dict(os.environ)
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _completion_response()
+
+    def strict_client_factory(**kwargs):
+        assert kwargs["follow_redirects"] is False
+        assert kwargs["trust_env"] is False
+        return httpx.Client(transport=httpx.MockTransport(handler), **kwargs)
+
+    def non_strict_client_factory(**kwargs):
+        return httpx.Client(transport=httpx.MockTransport(handler), **kwargs)
+
+    with (
+        patch.object(direct_deepseek, "DefaultHttpxClient", side_effect=strict_client_factory),
+        patch("openai._base_client.SyncHttpxClientWrapper", side_effect=non_strict_client_factory),
+    ):
+        adapter = DeepSeekDSPyAdapter(
+            model="deepseek-flash",
+            api_key=dedicated_key,
+            api_base="https://api.deepseek.com",
+            temperature=0.0,
+            use_v3_signature=True,
+            strict_api_route=strict_api_route,
+        )
+    try:
+        assert adapter.basic_request("synthetic prompt") == "synthetic improved"
+        assert len(requests) == 1
+        request = requests[0]
+        assert request.headers["authorization"] == f"Bearer {dedicated_key}"
+        assert request.headers.get_list("authorization") == [f"Bearer {dedicated_key}"]
+        assert "x-injected-header" not in request.headers
+        assert "openai-organization" not in request.headers
+        assert "openai-project" not in request.headers
+        assert adapter.client.organization is None
+        assert adapter.client.project is None
+        assert adapter.client.webhook_secret is None
+        assert dict(os.environ) == env_before
+    finally:
+        adapter.client.close()
+
+
+def test_deepseek_strict_transport_openai_error_is_sanitized() -> None:
+    secret = "sk-" + "synthetic-transport-openai-error-secret-0123456789"
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        raise openai.OpenAIError(f"transport leak {secret}")
+
+    def client_factory(**kwargs):
+        return httpx.Client(transport=httpx.MockTransport(handler), **kwargs)
+
+    with patch.object(direct_deepseek, "DefaultHttpxClient", side_effect=client_factory):
+        adapter = create_deepseek_adapter(
+            model="deepseek-flash",
+            api_key=secret,
+            api_base="https://api.deepseek.com",
+            temperature=0.0,
+            use_v3_signature=True,
+            strict_api_route=True,
+        )
+    try:
+        expected_error = (
+            LLMUpstreamFailureError
+            if _openai_propagates_transport_openai_error()
+            else LLMUpstreamUnavailableError
+        )
+        with pytest.raises(expected_error) as exc_info:
+            adapter.basic_request("synthetic prompt")
+        tb = "".join(
+            traceback.format_exception(exc_info.type, exc_info.value, exc_info.tb)
+        )
+        assert type(exc_info.value) is expected_error
+        assert len(calls) == 1
+        assert secret not in str(exc_info.value)
+        assert secret not in tb
+    finally:
+        adapter.client.close()
+
+
+def test_deepseek_non_strict_transport_openai_error_is_sanitized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "sk-" + "synthetic-transport-openai-error-secret-0123456789"
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        raise openai.OpenAIError(f"transport leak {secret}")
+
+    def client_factory(**kwargs):
+        return httpx.Client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(
+        "hemdov.infrastructure.adapters.deepseek_adapter.time.sleep",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "hemdov.infrastructure.adapters.deepseek_adapter.random.uniform",
+        lambda *_args, **_kwargs: 0.0,
+    )
+    with patch("openai._base_client.SyncHttpxClientWrapper", side_effect=client_factory):
+        adapter = DeepSeekDSPyAdapter(
+            model="deepseek-chat",
+            api_key=secret,
+            api_base="https://api.deepseek.com",
+        )
+    adapter.client.max_retries = 0
+    try:
+        with pytest.raises(RuntimeError) as exc_info:
+            adapter.basic_request("synthetic prompt")
+        tb = "".join(
+            traceback.format_exception(exc_info.type, exc_info.value, exc_info.tb)
+        )
+        assert type(exc_info.value) is RuntimeError
+        assert secret not in str(exc_info.value)
+        assert secret not in tb
+        if _openai_propagates_transport_openai_error():
+            assert len(calls) == 1
+        else:
+            assert len(calls) >= 1
+    finally:
+        adapter.client.close()
+
+
 # ---------------------------------------------------------------------------
 # LiteLLM adapters
 # ---------------------------------------------------------------------------
@@ -679,15 +862,83 @@ def _make_litellm_exception(kind: str, secret: str) -> BaseException:
             guardrail_name=f"guard {secret}",
         )
     if kind == "guardrail":
+        return litellm.exceptions.GuardrailRaisedException(
+            guardrail_name="guard", message=f"guardrail {secret}"
+        )
+    if kind == "legacy_guardrail":
         return litellm.exceptions.GuardrailInterventionNormalStringError(
             message=f"guardrail {secret}"
+        )
+    if kind == "modify_response":
+        return litellm.exceptions.ModifyResponseException(
+            message=f"modify response {secret}",
+            model="test/synthetic-model",
+            request_data={"model": "test/synthetic-model"},
+        )
+    if kind == "sensitive_data_route":
+        return litellm.exceptions.SensitiveDataRouteException(
+            route_to_model="test/private-model",
+            session_id="synthetic-session",
+            guardrail_name=f"guard {secret}",
+            message=f"sensitive data route {secret}",
         )
     raise AssertionError(f"unknown exception kind: {kind}")
 
 
+_AVAILABLE_LITELLM_EXC_KINDS = ["authentication", "budget", "blocked_pii"]
+if hasattr(litellm.exceptions, "GuardrailRaisedException"):
+    _AVAILABLE_LITELLM_EXC_KINDS.append("guardrail")
+if hasattr(litellm.exceptions, "GuardrailInterventionNormalStringError"):
+    _AVAILABLE_LITELLM_EXC_KINDS.append("legacy_guardrail")
+if hasattr(litellm.exceptions, "ModifyResponseException"):
+    _AVAILABLE_LITELLM_EXC_KINDS.append("modify_response")
+if hasattr(litellm.exceptions, "SensitiveDataRouteException"):
+    _AVAILABLE_LITELLM_EXC_KINDS.append("sensitive_data_route")
+
+
+def _litellm_direct_exception_classes() -> set[type[Exception]]:
+    return {
+        cls
+        for cls in vars(litellm.exceptions).values()
+        if isinstance(cls, type)
+        and cls.__module__ == "litellm.exceptions"
+        and issubclass(cls, Exception)
+        and Exception in cls.__bases__
+    }
+
+
+def test_exception_types_covers_all_litellm_direct_exception_classes() -> None:
+    caught = set(_exception_types())
+    direct = _litellm_direct_exception_classes()
+    assert direct <= caught
+    assert openai.OpenAIError in caught
+    assert all(issubclass(exc, Exception) for exc in caught)
+
+
+def test_litellm_1_101_3_direct_exception_inventory() -> None:
+    if importlib.metadata.version("litellm") != "1.101.3":
+        pytest.skip("litellm 1.101.3-specific exception inventory")
+    expected = {
+        litellm.exceptions.BudgetExceededError,
+        litellm.exceptions.GuardrailRaisedException,
+        litellm.exceptions.BlockedPiiEntityError,
+        litellm.exceptions.ModifyResponseException,
+        litellm.exceptions.SensitiveDataRouteException,
+    }
+    assert _litellm_direct_exception_classes() == expected
+    assert expected <= set(_exception_types())
+    assert {
+        "budget",
+        "guardrail",
+        "blocked_pii",
+        "modify_response",
+        "sensitive_data_route",
+    } <= set(_AVAILABLE_LITELLM_EXC_KINDS)
+
+
 @pytest.mark.parametrize("adapter_cls", [LiteLLMDSPyAdapter, PromptImproverLiteLLMAdapter])
 @pytest.mark.parametrize("method", ["basic_request", "__call__"])
-@pytest.mark.parametrize("exc_kind", ["authentication", "budget", "blocked_pii", "guardrail"])
+@pytest.mark.parametrize("exc_kind", _AVAILABLE_LITELLM_EXC_KINDS)
 def test_litellm_adapters_sanitize_exceptions(
     adapter_cls,
     method: str,

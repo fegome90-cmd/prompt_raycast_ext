@@ -46,8 +46,23 @@ def _scrub_secret_text(text: str, secret: str | None = None) -> str:
     return scrubbed
 
 
-def _exception_types() -> tuple[type[BaseException], ...]:
-    """Complete LiteLLM 1.80.11 exception surface (24 OpenAI + 4 LiteLLM)."""
+def _optional_litellm_exception(name: str) -> tuple[type[Exception], ...]:
+    """Return a LiteLLM exception class when present and safe to catch."""
+    import litellm
+
+    exc_type = getattr(litellm.exceptions, name, None)
+    if isinstance(exc_type, type) and issubclass(exc_type, Exception):
+        return (exc_type,)
+    return ()
+
+
+def _exception_types() -> tuple[type[Exception], ...]:
+    """Multi-version LiteLLM exception surface plus OpenAI and transport errors.
+
+    LiteLLM moved guardrail and response-routing exceptions between releases;
+    optional lookups keep the adapter catching the full direct-exception surface
+    across supported LiteLLM versions without catching ``BaseException``.
+    """
     import litellm
     import openai
 
@@ -56,7 +71,9 @@ def _exception_types() -> tuple[type[BaseException], ...]:
         litellm.exceptions.BudgetExceededError,
         litellm.exceptions.GuardrailRaisedException,
         litellm.exceptions.BlockedPiiEntityError,
-        litellm.exceptions.GuardrailInterventionNormalStringError,
+        *_optional_litellm_exception("GuardrailInterventionNormalStringError"),
+        *_optional_litellm_exception("ModifyResponseException"),
+        *_optional_litellm_exception("SensitiveDataRouteException"),
         ConnectionError,
         TimeoutError,
         ValueError,

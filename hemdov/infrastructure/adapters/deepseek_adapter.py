@@ -66,6 +66,37 @@ class DeepSeekRouteConfigError(ValueError):
     """The explicitly configured direct API binding is not eligible."""
 
 
+_ORIGINAL_OPENAI: type[OpenAI] = OpenAI
+
+
+class _IsolatedOpenAI(OpenAI):
+    """OpenAI client that ignores ambient ``OPENAI_*`` environment configuration.
+
+    The SDK reads ``OPENAI_CUSTOM_HEADERS``, ``OPENAI_ORG_ID``, ``OPENAI_PROJECT_ID``,
+    and ``OPENAI_WEBHOOK_SECRET`` from the process environment. This direct-client
+    boundary must only honor explicitly passed configuration, so reset those fields
+    after SDK initialization instead of mutating process-wide environment variables.
+    """
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        current = globals().get("OpenAI")
+        if current is not None and current is not _ORIGINAL_OPENAI:
+            # Preserve the existing test seam that patches the module-level SDK.
+            return current(*args, **kwargs)
+        return super().__new__(cls)
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        explicit_default_headers = kwargs.get("default_headers")
+        explicit_organization = kwargs.get("organization")
+        explicit_project = kwargs.get("project")
+        explicit_webhook_secret = kwargs.get("webhook_secret")
+        super().__init__(*args, **kwargs)
+        self._custom_headers = explicit_default_headers or {}
+        self.organization = explicit_organization
+        self.project = explicit_project
+        self.webhook_secret = explicit_webhook_secret
+
+
 class DeepSeekNoFallbackChatAdapter(ChatAdapter):
     """Keep DSPy's installed formatter/parser without its second JSON attempt."""
 
@@ -122,7 +153,7 @@ class DeepSeekDSPyAdapter(dspy.LM):
         if strict_api_route:
             # Explicit production binding only. No proxy env, redirect, SDK retry,
             # or second provider attempt after a transport/parse failure.
-            self.client = OpenAI(
+            self.client = _IsolatedOpenAI(
                 api_key=api_key,
                 base_url="https://api.deepseek.com",
                 max_retries=0,
@@ -133,7 +164,7 @@ class DeepSeekDSPyAdapter(dspy.LM):
                 ),
             )
         else:
-            self.client = OpenAI(
+            self.client = _IsolatedOpenAI(
                 api_key=resolved_api_key,
                 base_url=resolved_api_base,
             )
@@ -261,6 +292,14 @@ class DeepSeekDSPyAdapter(dspy.LM):
                         f"(attempt {attempt + 1}/{_MAX_RETRIES})"
                     )
                     time.sleep(wait)
+
+            except openai.OpenAIError as e:
+                raise RuntimeError(
+                    _scrub_key_text(
+                        f"DeepSeek SDK error: {type(e).__name__}: {e}",
+                        self._api_key,
+                    )
+                ) from None
 
         # Exhausted retries
         raise RuntimeError(
