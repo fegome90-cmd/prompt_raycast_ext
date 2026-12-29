@@ -16,7 +16,7 @@ import dspy
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from hemdov.infrastructure.config import Settings
-from hemdov.infrastructure.adapters.litellm_dspy_adapter_prompt import create_deepseek_adapter
+from hemdov.infrastructure.adapters.deepseek_adapter import create_deepseek_adapter
 from hemdov.interfaces import container
 
 

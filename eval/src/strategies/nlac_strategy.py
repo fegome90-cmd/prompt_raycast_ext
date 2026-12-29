@@ -96,26 +96,26 @@ class NLaCStrategy(PromptImproverStrategy):
         )
 
         # Build PromptObject (with KNN examples if available)
-        logger.info(f"Building NLaC prompt for: {original_idea[:50]}...")
+        logger.info("Building NLaC prompt | idea_length=%d", len(original_idea))
         try:
             prompt_obj = self.builder.build(request)
         except (ValueError, FileNotFoundError, json.JSONDecodeError) as e:
-            logger.exception(
-                f"Failed to build PromptObject for request: {original_idea[:50]}. "
-                f"Error: {type(e).__name__}: {e}"
+            logger.warning(
+                "Failed to build PromptObject | idea_length=%d | error_type=%s",
+                len(original_idea), type(e).__name__,
             )
             raise ValueError(
-                f"Unable to process request: {e}. "
-                f"Please check your input and try again."
-            ) from e
+                "Unable to process request. Please check your input and try again."
+            ) from None
         except Exception as e:
-            logger.exception(
-                f"Unexpected error building PromptObject for request: {original_idea[:50]}"
+            logger.error(
+                "Unexpected error building PromptObject | idea_length=%d | error_type=%s",
+                len(original_idea), type(e).__name__,
             )
             raise RuntimeError(
                 "An unexpected error occurred while processing your request. "
                 "Please try again or contact support if the issue persists."
-            ) from e
+            ) from None
 
         # Extract intent for routing
         intent = prompt_obj.strategy_meta.get("intent", "").lower()

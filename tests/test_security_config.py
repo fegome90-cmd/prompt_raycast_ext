@@ -27,6 +27,12 @@ from pydantic import SecretStr
 import api.launcher as launcher
 import api.main as main_module
 from api.main import app
+from hemdov.infrastructure.adapters import deepseek_adapter as direct_deepseek
+from hemdov.infrastructure.adapters.deepseek_adapter import (
+    DeepSeekDSPyAdapter,
+    DeepSeekRouteConfigError,
+    create_deepseek_adapter,
+)
 from hemdov.infrastructure.adapters.litellm_dspy_adapter import LiteLLMDSPyAdapter
 from hemdov.infrastructure.adapters.litellm_dspy_adapter_prompt import (
     PromptImproverLiteLLMAdapter,
@@ -224,8 +230,12 @@ def test_launcher_print_resolved_config_is_non_secret(
     launcher.main(["--print-resolved-config"])
     output = capsys.readouterr().out
     assert secret not in output
-    assert json.loads(output.strip()) == EXPECTED_PARITY_CONFIG
+    assert _json_loads(output) == EXPECTED_PARITY_CONFIG
     assert calls == []
+
+
+def _json_loads(text: str):
+    return json.loads(text.strip())
 
 
 # ---------------------------------------------------------------------------
@@ -292,7 +302,8 @@ def test_startup_parity_isolated_subprocesses(tmp_path: Path) -> None:
             timeout=120,
         )
         assert result.returncode == 0, f"command={command}\nstderr={result.stderr}"
-        assert json.loads(result.stdout.strip()) == EXPECTED_PARITY_CONFIG
+        parsed = _json_loads(result.stdout)
+        assert parsed == EXPECTED_PARITY_CONFIG
 
 
 def test_disable_dotenv_is_forced_in_fresh_subprocess(tmp_path: Path) -> None:
@@ -328,7 +339,7 @@ def test_disable_dotenv_is_forced_in_fresh_subprocess(tmp_path: Path) -> None:
         timeout=120,
     )
     assert result.returncode == 0, result.stderr
-    payload = json.loads(result.stdout.strip())
+    payload = _json_loads(result.stdout)
     assert payload["opens"] == 0
     for key in ("a", "b"):
         assert payload[key]["host"] == "127.0.0.1"
@@ -416,7 +427,7 @@ async def test_lifespan_cloud_provider_unavailable_is_recoverable(
         ),
         patch(
             "api.main.create_deepseek_adapter",
-            side_effect=AssertionError("deepseek adapter should not be used"),
+            side_effect=DeepSeekRouteConfigError("synthetic invalid deepseek credential"),
         ),
         patch(
             "api.main.create_openai_adapter",
@@ -446,49 +457,184 @@ async def test_lifespan_cloud_provider_unavailable_is_recoverable(
 
 
 # ---------------------------------------------------------------------------
+# DeepSeek adapter
+# ---------------------------------------------------------------------------
+
+
+def test_secretstr_unwrapped_into_strict_deepseek_adapter() -> None:
+    secret = "sk-" + "synthetic-strict-unwrapped-0123456789"
+    settings = Settings(DEEPSEEK_API_KEY=SecretStr(secret))
+    assert isinstance(settings.DEEPSEEK_API_KEY, SecretStr)
+    api_key = settings.get_secret("DEEPSEEK_API_KEY")
+    assert isinstance(api_key, str)
+    assert api_key == secret
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.headers["authorization"] == f"Bearer {secret}"
+        return httpx.Response(
+            200,
+            json={
+                "id": "synthetic",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "deepseek-flash",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "synthetic improved"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    def client_factory(**kwargs):
+        assert kwargs["follow_redirects"] is False
+        assert kwargs["trust_env"] is False
+        return httpx.Client(transport=httpx.MockTransport(handler), **kwargs)
+
+    with patch.object(direct_deepseek, "DefaultHttpxClient", side_effect=client_factory):
+        adapter = create_deepseek_adapter(
+            model="deepseek-flash",
+            api_key=api_key,
+            api_base="https://api.deepseek.com",
+            temperature=0.0,
+            use_v3_signature=True,
+            strict_api_route=True,
+        )
+    try:
+        assert adapter._strict_api_route is True
+        assert adapter.basic_request("synthetic prompt") == "synthetic improved"
+        assert len(requests) == 1
+        assert secret not in repr(adapter)
+    finally:
+        adapter.client.close()
+
+
+def test_deepseek_adapter_masks_repr_and_strict_requires_plain_str() -> None:
+    secret = "sk-" + "synthetic-deepseek-repr-secret-0123456789"
+    adapter = DeepSeekDSPyAdapter(
+        model="deepseek-chat",
+        api_key=secret,
+        api_base="https://api.deepseek.com",
+    )
+    assert secret not in repr(adapter)
+    assert secret not in str(adapter)
+    assert "[REDACTED]" in repr(adapter)
+
+    with patch.object(direct_deepseek, "OpenAI") as sdk:
+        with pytest.raises(DeepSeekRouteConfigError):
+            create_deepseek_adapter(
+                model="deepseek-flash",
+                api_key=SecretStr(secret),
+                api_base="https://api.deepseek.com",
+                strict_api_route=True,
+            )
+        sdk.assert_not_called()
+
+
+@pytest.mark.parametrize("exc_kind", ["auth", "status_retry"])
+def test_deepseek_non_strict_sanitizes_sdk_errors(
+    exc_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "sk-synthetic-deepseek-error-secret-0123456789"
+    adapter = DeepSeekDSPyAdapter(
+        model="deepseek-chat",
+        api_key=secret,
+        api_base="https://api.deepseek.com",
+    )
+    request = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
+    if exc_kind == "auth":
+        exc = openai.AuthenticationError(
+            f"invalid key {secret}",
+            response=httpx.Response(401, request=request),
+            body=None,
+        )
+    else:
+        exc = openai.APIStatusError(
+            f"server error {secret}",
+            response=httpx.Response(500, request=request),
+            body=None,
+        )
+
+    def fake_create(*args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(adapter.client.chat.completions, "create", fake_create)
+    if exc_kind == "status_retry":
+        monkeypatch.setattr(
+            "hemdov.infrastructure.adapters.deepseek_adapter.time.sleep",
+            lambda *_args, **_kwargs: None,
+        )
+        monkeypatch.setattr(
+            "hemdov.infrastructure.adapters.deepseek_adapter.random.uniform",
+            lambda *_args, **_kwargs: 0.0,
+        )
+
+    caplog.set_level(logging.WARNING)
+    try:
+        adapter.basic_request("synthetic prompt")
+    except RuntimeError as caught:
+        tb = traceback.format_exc()
+        raised = caught
+    else:
+        pytest.fail("expected RuntimeError")
+
+    assert type(raised) is RuntimeError
+    assert secret not in str(raised)
+    assert secret not in tb
+    assert secret not in caplog.text
+
+
+# ---------------------------------------------------------------------------
 # LiteLLM adapters
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("adapter_cls", "params_attr"),
-    [
-        (LiteLLMDSPyAdapter, "default_params"),
-        (PromptImproverLiteLLMAdapter, "kwargs"),
-    ],
-)
-def test_litellm_adapter_masks_key_and_omits_from_params(
-    adapter_cls, params_attr: str
-) -> None:
+@pytest.mark.parametrize("adapter_cls", [LiteLLMDSPyAdapter, PromptImproverLiteLLMAdapter])
+def test_litellm_adapter_masks_key_and_preserves_extra_body(adapter_cls) -> None:
     secret = "sk-synthetic-defaultparams-secret-0123456789"
+    extra_body = {"thinking": {"type": "disabled"}}
     adapter = adapter_cls(
         model="test/synthetic-model",
-        api_key=SecretStr(secret),
+        api_key=secret,
         api_base="https://api.example.invalid",
+        extra_body=extra_body,
         temperature=0.0,
     )
-    assert "api_key" not in getattr(adapter, params_attr)
+    assert "api_key" not in adapter.default_params
+    assert adapter.default_params["extra_body"] == extra_body
     assert adapter.api_key == secret
     assert secret not in repr(adapter)
     assert secret not in str(adapter)
     assert "[REDACTED]" in repr(adapter)
 
+    adapter_without_key = adapter_cls(
+        model="test/synthetic-model",
+        api_key=None,
+        api_base="https://api.example.invalid",
+        extra_body=extra_body,
+        temperature=0.0,
+    )
+    assert "api_key" not in adapter_without_key.default_params
+    assert adapter_without_key.default_params["extra_body"] == extra_body
 
-@pytest.mark.parametrize(
-    ("adapter_cls", "params_attr"),
-    [
-        (LiteLLMDSPyAdapter, "default_params"),
-        (PromptImproverLiteLLMAdapter, "kwargs"),
-    ],
-)
+
 def test_litellm_adapter_injects_api_key_only_at_call_time(
-    adapter_cls, params_attr: str, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     secret = "sk-synthetic-calltime-secret-0123456789"
-    adapter = adapter_cls(
+    adapter = LiteLLMDSPyAdapter(
         model="test/synthetic-model",
         api_key=secret,
         api_base="https://api.example.invalid",
+        extra_body={"thinking": {"type": "disabled"}},
     )
     captured: dict = {}
 
@@ -506,12 +652,10 @@ def test_litellm_adapter_injects_api_key_only_at_call_time(
         return Response()
 
     monkeypatch.setattr(adapter.litellm, "completion", fake_completion)
-    if adapter_cls is LiteLLMDSPyAdapter:
-        assert adapter.basic_request("synthetic prompt") == "synthetic output"
-    else:
-        assert adapter(prompt="synthetic prompt") == ["synthetic output"]
+    assert adapter.basic_request("synthetic prompt") == "synthetic output"
     assert captured["api_key"] == secret
-    assert "api_key" not in getattr(adapter, params_attr)
+    assert captured["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert "api_key" not in adapter.default_params
 
 
 def _make_litellm_exception(kind: str, secret: str) -> BaseException:
@@ -541,14 +685,8 @@ def _make_litellm_exception(kind: str, secret: str) -> BaseException:
     raise AssertionError(f"unknown exception kind: {kind}")
 
 
-@pytest.mark.parametrize(
-    ("adapter_cls", "method"),
-    [
-        (LiteLLMDSPyAdapter, "basic_request"),
-        (LiteLLMDSPyAdapter, "__call__"),
-        (PromptImproverLiteLLMAdapter, "__call__"),
-    ],
-)
+@pytest.mark.parametrize("adapter_cls", [LiteLLMDSPyAdapter, PromptImproverLiteLLMAdapter])
+@pytest.mark.parametrize("method", ["basic_request", "__call__"])
 @pytest.mark.parametrize("exc_kind", ["authentication", "budget", "blocked_pii", "guardrail"])
 def test_litellm_adapters_sanitize_exceptions(
     adapter_cls,
@@ -574,8 +712,10 @@ def test_litellm_adapters_sanitize_exceptions(
     try:
         if method == "basic_request":
             adapter.basic_request("synthetic prompt")
-        else:
+        elif adapter.use_v3_signature:
             adapter(prompt="synthetic prompt")
+        else:
+            adapter("synthetic prompt")
     except RuntimeError as caught:
         tb = traceback.format_exc()
         raised = caught

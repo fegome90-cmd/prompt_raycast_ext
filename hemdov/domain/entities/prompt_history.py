@@ -9,6 +9,8 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from hemdov.domain.enums import FrameworkType
+
 logger = logging.getLogger(__name__)
 
 
@@ -45,9 +47,6 @@ class PromptHistory:
 
     def __post_init__(self):
         """Validate business invariants."""
-        # Validate framework is allowed value (NOW RAISES INSTEAD OF DEFAULTING)
-        from hemdov.domain.metrics.dimensions import FrameworkType
-
         valid_frameworks = {f.value for f in FrameworkType}
 
         if self.framework not in valid_frameworks:

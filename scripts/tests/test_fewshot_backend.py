@@ -47,7 +47,7 @@ def test_backend_with_fewshot():
 
     # Configure DSPy LM
     print("\n🔧 Configuring DSPy LM...")
-    from hemdov.infrastructure.adapters.litellm_dspy_adapter_prompt import create_deepseek_adapter
+    from hemdov.infrastructure.adapters.deepseek_adapter import create_deepseek_adapter
     lm = create_deepseek_adapter(
         model=settings.LLM_MODEL,
         api_key=settings.get_secret("DEEPSEEK_API_KEY"),

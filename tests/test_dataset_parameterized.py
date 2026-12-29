@@ -129,7 +129,9 @@ Selected this role for technical expertise and the framework for systematic prob
 dspy.settings.configure(lm=MockLM())
 
 # Import main after DSPy is configured
+import api.prompt_improver_api as api_module
 from api.main import app
+from api.rate_limiter import limiter
 
 
 def load_integration_test_cases():
@@ -170,8 +172,34 @@ def load_integration_test_cases():
 
 @pytest.fixture
 def client():
-    """Create test client for FastAPI app."""
-    return TestClient(app)
+    """Create test client for FastAPI app with DB and rate-limit isolation."""
+    limiter.reset()
+    had_legacy_available = hasattr(app.state, "legacy_available")
+    previous_legacy_available = getattr(app.state, "legacy_available", False)
+    app.state.legacy_available = True
+
+    fake_repo = AsyncMock()
+    fake_repo.save = AsyncMock(return_value=None)
+
+    async def _isolated_get_repository(settings):
+        if not settings.SQLITE_ENABLED:
+            return None
+        if not await api_module._circuit_breaker.should_attempt():
+            return None
+        return fake_repo
+
+    try:
+        with patch(
+            "api.prompt_improver_api.get_repository",
+            side_effect=_isolated_get_repository,
+        ):
+            yield TestClient(app)
+    finally:
+        limiter.reset()
+        if had_legacy_available:
+            app.state.legacy_available = previous_legacy_available
+        else:
+            delattr(app.state, "legacy_available")
 
 
 @pytest.mark.parametrize("test_case", load_integration_test_cases())

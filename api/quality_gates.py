@@ -295,6 +295,21 @@ DEFAULT_TEMPLATES: dict[str, dict[str, Any]] = {
         "required_keys": [],
         "actionable": False,
         "coverage_keywords": []
+    },
+    "improved_prompt_md": {
+        "id": "improved_prompt_md",
+        "name": "Improved Prompt (Markdown)",
+        "requires_json": False,
+        "markdown_sections": [
+            "Role:",
+            "Directive:",
+            "Framework:",
+            "Guardrails:"
+        ],
+        "type": "improved_prompt",
+        "required_keys": [],
+        "actionable": True,
+        "coverage_keywords": ["role", "directive", "framework", "guardrails"]
     }
 }
 
@@ -457,6 +472,26 @@ def gate2_min_completeness(
             gate_version="0.1",
             status=GateSeverity.PASS,
             details={"has_code_block": True}
+        )
+
+    elif template.type == "improved_prompt":
+        # Improved prompt: must have at least 2 key sections
+        # Check for either bold (**Role:**) or plain (Role:) section labels case-insensitively
+        prompt_sections_lower = ['role:', 'directive:', 'framework:', 'guardrails:']
+        output_lower = output.lower()
+        found = sum(1 for s in prompt_sections_lower if s in output_lower)
+        if found < 2:
+            return GateResult(
+                gate_id="v0.1_gate2_completeness",
+                gate_version="0.1",
+                status=GateSeverity.FAIL,
+                details={"reason": "Prompt missing key sections", "sections_found": found, "required_sections": prompt_sections_lower}
+            )
+        return GateResult(
+            gate_id="v0.1_gate2_completeness",
+            gate_version="0.1",
+            status=GateSeverity.PASS,
+            details={"sections_found": found}
         )
 
     else:

@@ -37,7 +37,7 @@ def test_invalid_framework_raises_value_error():
 
 def test_valid_frameworks_accepted():
     """Test that all valid frameworks are accepted."""
-    from hemdov.domain.metrics.dimensions import FrameworkType
+    from hemdov.domain.enums import FrameworkType
 
     for framework in [f.value for f in FrameworkType]:
         history = PromptHistory(

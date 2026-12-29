@@ -5,7 +5,7 @@ Run this before deploying Task 2 fixes to identify affected records.
 """
 
 from hemdov.domain.entities.prompt_history import PromptHistory
-from hemdov.domain.metrics.dimensions import FrameworkType
+from hemdov.domain.enums import FrameworkType
 
 
 def find_invalid_frameworks(histories: list[PromptHistory]) -> list[dict]:

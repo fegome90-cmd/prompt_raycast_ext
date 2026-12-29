@@ -18,8 +18,8 @@ from hemdov.domain.metrics.analyzers import (
     TrendMetrics,
     TrendPoint,
 )
+from hemdov.domain.enums import FrameworkType
 from hemdov.domain.metrics.dimensions import (
-    FrameworkType,
     ImpactMetrics,
     PerformanceMetrics,
     PromptMetrics,

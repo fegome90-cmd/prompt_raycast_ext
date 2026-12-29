@@ -12,6 +12,8 @@ from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from hemdov.domain.errors import UpstreamLLMError
+
 logger = logging.getLogger(__name__)
 
 
@@ -89,6 +91,25 @@ def create_exception_handlers() -> dict[
         return JSONResponse(
             status_code=400,
             content={"detail": f"Invalid type: {str(exc)}"}
+        )
+
+    async def upstream_llm_error_handler(
+        request: Request, exc: UpstreamLLMError
+    ) -> JSONResponse:
+        # Log safe metadata only; never str(exc), secrets, or tracebacks.
+        logger.error(
+            "UpstreamLLMError in %s: type=%s http_status=%s error_code=%s",
+            request.url.path,
+            type(exc).__name__,
+            exc.http_status,
+            exc.error_code,
+        )
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={
+                "detail": exc.public_detail,
+                "error_code": exc.error_code,
+            },
         )
 
     async def runtime_error_handler(request: Request, exc: RuntimeError) -> JSONResponse:
@@ -172,6 +193,7 @@ def create_exception_handlers() -> dict[
         ValueError: value_error_handler,
         KeyError: key_error_handler,
         TypeError: type_error_handler,
+        UpstreamLLMError: upstream_llm_error_handler,
         RuntimeError: runtime_error_handler,
         AttributeError: attribute_error_handler,
         ConnectionError: connection_error_handler,

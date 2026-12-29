@@ -14,6 +14,7 @@ from enum import Enum
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from api.circuit_breaker import CircuitBreaker
@@ -22,6 +23,7 @@ from api.quality_gates import GateReport, evaluate_output, get_template_summary
 from eval.src.dspy_prompt_improver import PromptImprover
 from eval.src.strategy_selector import StrategySelector
 from hemdov.domain.entities.prompt_history import PromptHistory
+from hemdov.domain.errors import UpstreamLLMError
 from hemdov.domain.metrics.evaluators import (
     ImpactData,
     PromptMetricsCalculator,
@@ -367,6 +369,8 @@ async def improve_prompt(req: ImprovePromptRequest, request: Request):
     # Use StrategySelector for intelligent strategy routing
     # NLaC mode is enabled when req.mode == "nlac"
     use_nlac = req.mode == "nlac"
+    if not use_nlac and getattr(request.app.state, "legacy_available", False) is not True:
+        raise HTTPException(status_code=503, detail="Legacy model configuration unavailable. Local NLaC remains available.")
     selector = await get_strategy_selector(settings, use_nlac=use_nlac)
     strategy = selector.select(req.idea, req.context)
     complexity = selector.get_complexity(req.idea, req.context)
@@ -563,10 +567,25 @@ async def improve_prompt(req: ImprovePromptRequest, request: Request):
             f"Strategy {strategy.name} timed out after {STRATEGY_TIMEOUT_SECONDS}s | "
             f"idea_length: {len(req.idea)}"
         )
-        raise HTTPException(
-            status_code=504,  # Gateway Timeout
-            detail="Prompt improvement took too long. Please try with a shorter prompt."
-        ) from None
+        return JSONResponse(
+            status_code=504,
+            content={
+                "detail": "LLM provider request timed out. Please try again.",
+                "error_code": "llm_timeout",
+            },
+        )
+    except UpstreamLLMError as e:
+        logger.error(
+            "Upstream LLM error | error_type=%s http_status=%s error_code=%s strategy=%s",
+            type(e).__name__,
+            e.http_status,
+            e.error_code,
+            strategy.name,
+        )
+        return JSONResponse(
+            status_code=e.http_status,
+            content={"detail": e.public_detail, "error_code": e.error_code},
+        )
     except (ConnectionError, OSError) as e:
         logger.error(f"Connection/IO error during prompt improvement: {type(e).__name__}: {e}")
         raise HTTPException(

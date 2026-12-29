@@ -1,11 +1,30 @@
 """Domain error types - pure, no IO, no infrastructure dependencies.
 
-These errors are frozen dataclasses that represent business-level failures.
-They contain no logging, no async operations, no external dependencies.
+This package serves two distinct, documented purposes:
+
+- **Frozen ``DomainError`` dataclasses** (``ErrorCategory``, ``DomainError``,
+  ``LLMProviderError``, ``CacheError``, ``PersistenceError``): immutable
+  structured records used by the infrastructure error mapper for logging and
+  analytics. They are not raised on the request path.
+- **Raisable ``UpstreamLLMError(RuntimeError)`` exceptions**
+  (``hemdov.domain.errors.llm_exceptions``, re-exported here): request-path
+  exceptions mapping directly to fixed HTTP statuses, ``error_code`` values,
+  and public details. They contain no IO or external dependencies.
 """
 
 from dataclasses import dataclass
 from enum import Enum
+
+from hemdov.domain.errors.llm_exceptions import (
+    LLMAuthenticationError,
+    LLMIncompleteResponseError,
+    LLMInsufficientBalanceError,
+    LLMRateLimitError,
+    LLMUpstreamFailureError,
+    LLMUpstreamTimeoutError,
+    LLMUpstreamUnavailableError,
+    UpstreamLLMError,
+)
 
 
 class ErrorCategory(Enum):
@@ -95,3 +114,20 @@ class PersistenceError(DomainError):
     entity_type: str  # "PromptHistory", "Metrics", "CacheEntry"
     operation: str  # "save", "find", "delete", "initialize"
     # db_path, connection details, etc. go in context dict
+
+
+__all__ = [
+    "ErrorCategory",
+    "DomainError",
+    "LLMProviderError",
+    "CacheError",
+    "PersistenceError",
+    "UpstreamLLMError",
+    "LLMAuthenticationError",
+    "LLMInsufficientBalanceError",
+    "LLMRateLimitError",
+    "LLMUpstreamUnavailableError",
+    "LLMUpstreamTimeoutError",
+    "LLMUpstreamFailureError",
+    "LLMIncompleteResponseError",
+]

@@ -1,108 +1,48 @@
 """
 LiteLLM DSPy Adapter (PromptImprover)
 
-Parallel adapter to avoid impacting the HemDov production adapter.
-Compatible with DSPy v3 call signatures.
+Backward-compatible wrapper that delegates to the unified LiteLLMDSPyAdapter
+with DSPy v3 signature enabled.
+
+Previously a parallel adapter to avoid impacting the HemDov production adapter.
+Now delegates to the unified adapter with use_v3_signature=True.
 """
 
 import os
-from typing import Any
-
-import dspy
-import litellm
-from pydantic import SecretStr
 
 from hemdov.infrastructure.adapters.litellm_dspy_adapter import (
-    _exception_types,
-    _scrub_secret_text,
-    _unwrap_key,
+    LiteLLMDSPyAdapter,
 )
 
 
-class PromptImproverLiteLLMAdapter(dspy.LM):
-    """LiteLLM adapter compatible with DSPy v3 prompt/messages calls."""
+class PromptImproverLiteLLMAdapter(LiteLLMDSPyAdapter):
+    """LiteLLM adapter with DSPy v3 prompt/messages calls enabled.
+
+    Thin subclass of LiteLLMDSPyAdapter with use_v3_signature=True.
+    Compatible with DSPy v3 call signatures.
+    """
 
     def __init__(
         self,
         model: str,
         api_base: str | None = None,
-        api_key: str | SecretStr | None = None,
+        api_key: str | None = None,
         temperature: float = 0.3,
         max_tokens: int = 2000,
         **kwargs,
     ) -> None:
-        super().__init__(model, api_base=api_base, **kwargs)
-        self.model = model
-        self.api_base = api_base
-        self.api_key = _unwrap_key(api_key) or os.getenv("LITELLM_API_KEY")
-        self.temperature = temperature
-        self.max_tokens = max_tokens
-        self.litellm = litellm
-        # Never store plaintext api_key inside kwargs dict.
-        self.kwargs = {
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        if api_base:
-            self.kwargs["api_base"] = api_base
-
-    def __repr__(self) -> str:
-        masked_key = "[REDACTED]" if self.api_key else None
-        return (
-            f"{type(self).__name__}(model={self.model!r}, api_base={self.api_base!r}, "
-            f"api_key={masked_key!r}, temperature={self.temperature!r}, "
-            f"max_tokens={self.max_tokens!r})"
+        super().__init__(
+            model=model,
+            api_base=api_base,
+            api_key=api_key or os.getenv("LITELLM_API_KEY"),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            use_v3_signature=True,
+            **kwargs,
         )
 
-    def _build_params(self, kwargs: dict[str, Any]) -> dict[str, Any]:
-        params = {**self.kwargs, **kwargs}
-        if self.api_key and not params.get("api_key"):
-            params["api_key"] = self.api_key
-        return params
 
-    def _sanitized_error(self, exc: BaseException) -> str:
-        message = _scrub_secret_text(str(exc), self.api_key)
-        return f"LiteLLM request failed: {type(exc).__name__}: {message}"
-
-    def __call__(
-        self,
-        prompt: str | None = None,
-        messages: list[dict[str, Any]] | None = None,
-        **kwargs,
-    ) -> list[str]:
-        if messages is None:
-            if prompt is None:
-                raise ValueError("LiteLLM adapter requires prompt or messages")
-            messages = [{"role": "user", "content": prompt}]
-
-        params = self._build_params(kwargs)
-        requested_n = int(params.pop("n", 1))
-
-        try:
-            response = self.litellm.completion(
-                model=self.model,
-                messages=messages,
-                **params,
-            )
-        except _exception_types() as exc:
-            raise RuntimeError(self._sanitized_error(exc)) from None
-
-        outputs: list[str] = []
-        for choice in response.choices:
-            if hasattr(choice, "message"):
-                outputs.append(choice.message.content)
-            else:
-                outputs.append(choice["text"])
-
-        if not outputs:
-            outputs = [""]
-
-        if requested_n > len(outputs):
-            outputs.extend([outputs[0]] * (requested_n - len(outputs)))
-
-        return outputs
-
-
+# Factory functions for common providers
 def create_ollama_adapter(
     model: str = "hf.co/mradermacher/Novaeus-Promptist-7B-Instruct-i1-GGUF:Q5_K_M",
     base_url: str = "http://localhost:11434",
@@ -117,41 +57,60 @@ def create_ollama_adapter(
 
 
 def create_gemini_adapter(
-    model: str = "gemini-pro", api_key: str | SecretStr | None = None, **kwargs
+    model: str = "gemini-pro", api_key: str | None = None, **kwargs
 ) -> PromptImproverLiteLLMAdapter:
     """Create Gemini adapter."""
     return PromptImproverLiteLLMAdapter(
         model=f"gemini/{model}",
-        api_key=_unwrap_key(api_key) or os.getenv("GEMINI_API_KEY"),
+        api_key=api_key or os.getenv("GEMINI_API_KEY"),
         **kwargs,
     )
 
 
 def create_deepseek_adapter(
-    model: str = "deepseek-chat", api_key: str | SecretStr | None = None, **kwargs
+    model: str = "deepseek-chat", api_key: str | None = None, api_base: str | None = None, **kwargs
 ) -> PromptImproverLiteLLMAdapter:
-    """Create DeepSeek adapter."""
+    """Create DeepSeek adapter.
+
+    Args:
+        model: Model name (e.g. deepseek-v4-flash, deepseek-chat)
+        api_key: DeepSeek API key (falls back to DEEPSEEK_API_KEY env)
+        api_base: API base URL (falls back to DEEPSEEK_API_BASE env,
+                  then to https://api.deepseek.com)
+        **kwargs: Additional params passed to PromptImproverLiteLLMAdapter
+    """
+    resolved_api_base = api_base or os.getenv("DEEPSEEK_API_BASE") or "https://api.deepseek.com"
+
+    # DeepSeek V4 enables thinking mode by default, generating hidden
+    # reasoning tokens that are billed but not visible in the response.
+    # Disable it unless the caller explicitly opts in.
+    extra_body = kwargs.pop("extra_body", None)
+    if extra_body is None and "v4" in model:
+        extra_body = {"thinking": {"type": "disabled"}}
+
     return PromptImproverLiteLLMAdapter(
         model=f"deepseek/{model}",
-        api_key=_unwrap_key(api_key) or os.getenv("DEEPSEEK_API_KEY"),
+        api_key=api_key or os.getenv("DEEPSEEK_API_KEY"),
+        api_base=resolved_api_base,
+        extra_body=extra_body,
         **kwargs,
     )
 
 
 def create_openai_adapter(
-    model: str = "gpt-4o", api_key: str | SecretStr | None = None, **kwargs
+    model: str = "gpt-4o", api_key: str | None = None, **kwargs
 ) -> PromptImproverLiteLLMAdapter:
     """Create OpenAI adapter."""
     return PromptImproverLiteLLMAdapter(
         model=f"openai/{model}",
-        api_key=_unwrap_key(api_key) or os.getenv("OPENAI_API_KEY"),
+        api_key=api_key or os.getenv("OPENAI_API_KEY"),
         **kwargs,
     )
 
 
 def create_anthropic_adapter(
     model: str = "claude-3-5-sonnet-20241022",
-    api_key: str | SecretStr | None = None,
+    api_key: str | None = None,
     base_url: str | None = None,
     **kwargs,
 ) -> PromptImproverLiteLLMAdapter:
@@ -174,9 +133,7 @@ def create_anthropic_adapter(
         PromptImproverLiteLLMAdapter configured for Anthropic
     """
     resolved_api_key = (
-        _unwrap_key(api_key)
-        or os.getenv("ANTHROPIC_API_KEY")
-        or os.getenv("HEMDOV_ANTHROPIC_API_KEY")
+        api_key or os.getenv("ANTHROPIC_API_KEY") or os.getenv("HEMDOV_ANTHROPIC_API_KEY")
     )
 
     adapter_kwargs = {

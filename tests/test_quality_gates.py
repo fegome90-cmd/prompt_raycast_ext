@@ -60,6 +60,12 @@ def example_template():
     return TemplateSpec.from_dict("example_md", DEFAULT_TEMPLATES["example_md"])
 
 
+@pytest.fixture
+def improved_prompt_template():
+    """Improved prompt markdown template spec"""
+    return TemplateSpec.from_dict("improved_prompt_md", DEFAULT_TEMPLATES["improved_prompt_md"])
+
+
 # ============================================================================
 # v0.1 Gate Tests - Format
 # ============================================================================
@@ -106,6 +112,28 @@ class TestV01Gate1Format:
         output = "Some text with ```code``` here"
         result = gate1_expected_format(output, example_template, thresholds)
         assert result.status == GateSeverity.PASS
+
+    def test_improved_prompt_with_sections_passes(self, improved_prompt_template, thresholds):
+        """Improved prompt with all sections passes format"""
+        output = (
+            "**Role:** You are an expert.\n"
+            "**Directive:** Do the task.\n"
+            "**Framework:** Use Chain-of-Thought reasoning.\n"
+            "**Guardrails:** Follow the rules."
+        )
+        result = gate1_expected_format(output, improved_prompt_template, thresholds)
+        assert result.status == GateSeverity.PASS
+        assert result.details["all_sections_present"] is True
+
+    def test_improved_prompt_missing_sections_fails(self, improved_prompt_template, thresholds):
+        """Improved prompt missing sections fails format"""
+        output = (
+            "**Role:** You are an expert.\n"
+            "**Directive:** Do the task."
+        )
+        result = gate1_expected_format(output, improved_prompt_template, thresholds)
+        assert result.status == GateSeverity.FAIL
+        assert len(result.details["missing_sections"]) > 0
 
 
 # ============================================================================
@@ -168,6 +196,25 @@ class TestV01Gate2Completeness:
         output = "Just some text without code"
         result = gate2_min_completeness(output, example_template, thresholds)
         assert result.status == GateSeverity.FAIL
+
+    def test_improved_prompt_with_sections_passes(self, improved_prompt_template, thresholds):
+        """Improved prompt with key sections passes"""
+        output = (
+            "**Role:** You are an expert assistant.\n"
+            "**Directive:** Your mission is to complete the task.\n"
+            "**Framework:** Use Chain-of-Thought reasoning.\n"
+            "**Guardrails:** Follow constraints."
+        )
+        result = gate2_min_completeness(output, improved_prompt_template, thresholds)
+        assert result.status == GateSeverity.PASS
+        assert result.details["sections_found"] >= 2
+
+    def test_improved_prompt_without_sections_fails(self, improved_prompt_template, thresholds):
+        """Improved prompt without key sections fails"""
+        output = "Just some text without proper prompt structure"
+        result = gate2_min_completeness(output, improved_prompt_template, thresholds)
+        assert result.status == GateSeverity.FAIL
+        assert result.details["sections_found"] < 2
 
 
 # ============================================================================
@@ -440,6 +487,18 @@ class TestIntegration:
         report = evaluate_output(output, "json", DEFAULT_TEMPLATES["json"])
         assert not report.v0_1_pass
         assert not report.overall_pass
+
+    def test_improved_prompt_valid_output(self):
+        """Valid improved prompt output passes all gates"""
+        output = (
+            "**Role:** You are a World-Class Software Architect with over 20 years of experience.\n"
+            "**Directive:** To design a robust, scalable system.\n"
+            "**Framework:** Use Chain-of-Thought for structured reasoning.\n"
+            "**Guardrails:** Avoid unnecessary complexity."
+        )
+        report = evaluate_output(output, "improved_prompt_md", DEFAULT_TEMPLATES["improved_prompt_md"])
+        assert report.v0_1_pass
+        assert report.overall_pass
 
 
 # ============================================================================

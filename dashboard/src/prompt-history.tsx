@@ -96,13 +96,13 @@ function PromptHistoryList({
           subtitle={`${formatTimestamp(entry.timestamp)} • ${entry.inputLength} → ${entry.prompt.length} chars`}
           accessories={[
             {
-              text: entry.source === "dspy" ? "DSPy" : "Ollama",
+              text: entry.source === "dspy" ? "Backend" : entry.source === "ollama" ? "Ollama" : "Unknown",
               icon: entry.source === "dspy" ? "⤒" : "○",
             },
-            ...(entry.meta?.confidence
+            ...(entry.meta?.confidence != null
               ? [
                   {
-                    text: `${Math.round(entry.meta.confidence)}%`,
+                    text: `${Math.round(entry.meta.confidence * 100)}%`,
                     icon: Typography.confidenceIcon(entry.meta.confidence),
                   },
                 ]
@@ -122,6 +122,7 @@ function PromptHistoryList({
                   shortcut={{ modifiers: ["cmd", "shift"], key: "v" }}
                   target={<PromptHistoryDetail entry={entry} />}
                 />
+                <Action.Paste title="Paste Prompt" content={entry.prompt} />
               </ActionPanel.Section>
             </ActionPanel>
           }

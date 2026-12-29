@@ -11,16 +11,8 @@ Each dimension captures specific aspects of prompt quality:
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from enum import Enum
 
-
-class FrameworkType(Enum):
-    """Allowed framework types."""
-
-    CHAIN_OF_THOUGHT = "chain-of-thought"
-    TREE_OF_THOUGHTS = "tree-of-thoughts"
-    DECOMPOSITION = "decomposition"
-    ROLE_PLAYING = "role-playing"
+from hemdov.domain.enums import FrameworkType
 
 
 # ============================================================================

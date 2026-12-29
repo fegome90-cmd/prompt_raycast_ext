@@ -24,7 +24,7 @@ describe("promptStorage", () => {
   const TEMP_STORAGE_DIR = join(tmpdir(), `raycast-test-${TEST_TIMESTAMP}`);
 
   let storageModule: typeof import("../promptStorage");
-  let osModule: { homedir: ReturnType<typeof vi.fn> };
+  let osModule: typeof import("os");
 
   beforeEach(async () => {
     // Clear entire temp directory before each test

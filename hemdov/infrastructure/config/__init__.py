@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     LLM_API_KEY: SecretStr | None = None
     GEMINI_API_KEY: SecretStr | None = None
     DEEPSEEK_API_KEY: SecretStr | None = None
+    DEEPSEEK_API_BASE: str | None = None
     OPENAI_API_KEY: SecretStr | None = None
     ANTHROPIC_API_KEY: SecretStr | None = None
     HEMDOV_ANTHROPIC_API_KEY: SecretStr | None = None

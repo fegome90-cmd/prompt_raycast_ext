@@ -18,13 +18,14 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from hemdov.domain.enums import FrameworkType
 from .dimensions import (
-    FrameworkType,
     ImpactMetrics,
     PerformanceMetrics,
     PromptMetrics,
     QualityMetrics,
 )
+from hemdov.infrastructure.pricing import PRICING_TABLE
 
 logger = logging.getLogger(__name__)
 
@@ -33,28 +34,6 @@ logger = logging.getLogger(__name__)
 # COST CALCULATION
 # ============================================================================
 
-PRICING_TABLE = {
-    "anthropic": {
-        "claude-haiku-4-5-20251001": {"input": 0.00008, "output": 0.00024},  # per 1K tokens
-        "claude-sonnet-4-5-20250929": {"input": 0.003, "output": 0.015},
-        "claude-opus-4-20250514": {"input": 0.015, "output": 0.075},
-    },
-    "deepseek": {
-        "deepseek-chat": {"input": 0.00014, "output": 0.00028},
-        "deepseek-reasoner": {"input": 0.00055, "output": 0.00219},
-    },
-    "openai": {
-        "gpt-4o-mini": {"input": 0.00015, "output": 0.00060},
-        "gpt-4o": {"input": 0.0025, "output": 0.01},
-    },
-    "gemini": {
-        "gemini-2.0-flash-exp": {"input": 0.00001, "output": 0.00001},  # Approx
-        "gemini-2.5-pro": {"input": 0.00125, "output": 0.005},
-    },
-    "ollama": {
-        "default": {"input": 0.0, "output": 0.0},  # Free
-    },
-}
 
 
 def calculate_cost(
@@ -62,6 +41,9 @@ def calculate_cost(
     model: str,
     input_tokens: int,
     output_tokens: int,
+    cache_hit_tokens: int = 0,
+    cache_miss_tokens: int = 0,
+    reasoning_tokens: int = 0,
 ) -> float:
     """
     Calculate cost in USD for a given API call.
@@ -71,6 +53,9 @@ def calculate_cost(
         model: Model name
         input_tokens: Number of input tokens
         output_tokens: Number of output tokens
+        cache_hit_tokens: Number of cached input tokens (DeepSeek discount)
+        cache_miss_tokens: Number of uncached input tokens
+        reasoning_tokens: Number of thinking/reasoning tokens (billed as output)
 
     Returns:
         Cost in USD
@@ -90,12 +75,21 @@ def calculate_cost(
         # Use default or free
         rates = pricing.get("default", {"input": 0.0, "output": 0.0})
 
-    input_cost = (input_tokens / 1000) * rates["input"]
-    output_cost = (output_tokens / 1000) * rates["output"]
+    # Cache-aware cost calculation (DeepSeek V4)
+    # If cache tokens are provided, use them for accurate pricing
+    if cache_hit_tokens > 0 or cache_miss_tokens > 0:
+        cache_hit_rate = rates.get("cache_hit", rates["input"])
+        input_cost = (cache_hit_tokens / 1000) * cache_hit_rate
+        input_cost += (cache_miss_tokens / 1000) * rates["input"]
+    else:
+        # Fallback: treat all input_tokens as cache misses
+        input_cost = (input_tokens / 1000) * rates["input"]
+
+    # Reasoning tokens are billed at output rate
+    total_output = output_tokens + reasoning_tokens
+    output_cost = (total_output / 1000) * rates["output"]
 
     return input_cost + output_cost
-
-
 def estimate_tokens(text: str) -> int:
     """
     Estimate token count from text.

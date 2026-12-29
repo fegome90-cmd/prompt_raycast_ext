@@ -4,8 +4,8 @@ Tests for metrics calculation logic (evaluators.py).
 Tests quality, performance, and impact evaluators.
 """
 
+from hemdov.domain.enums import FrameworkType
 from hemdov.domain.metrics.dimensions import (
-    FrameworkType,
     ImpactMetrics,
     PerformanceMetrics,
     PromptMetrics,

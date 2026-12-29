@@ -23,8 +23,9 @@ os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
 import dspy
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
@@ -37,9 +38,13 @@ from api.middleware import RequestIDMiddleware
 from api.prompt_history_api import router as history_router
 from api.prompt_improver_api import router as prompt_improver_router
 from api.rate_limiter import limiter
+from hemdov.infrastructure.adapters.deepseek_adapter import (
+    DeepSeekNoFallbackChatAdapter,
+    DeepSeekRouteConfigError,
+    create_deepseek_adapter,
+)
 from hemdov.infrastructure.adapters.litellm_dspy_adapter_prompt import (
     create_anthropic_adapter,
-    create_deepseek_adapter,
     create_gemini_adapter,
     create_ollama_adapter,
     create_openai_adapter,
@@ -109,16 +114,23 @@ async def lifespan(app: FastAPI):
                 temperature=temp,  # Uses 0.0 from DEFAULT_TEMPERATURE
             )
     elif provider == "deepseek":
-        api_key = settings.resolve_api_key("DEEPSEEK_API_KEY", "LLM_API_KEY")
-        if not _is_locally_valid_key(api_key, prefix="sk-"):
+        api_key = settings.resolve_api_key("DEEPSEEK_API_KEY")
+        if api_key is not None and not _is_locally_valid_key(api_key, prefix="sk-"):
             lm = None
             _warn_provider_unavailable(provider)
         else:
-            lm = create_deepseek_adapter(
-                model=settings.LLM_MODEL,
-                api_key=api_key,
-                temperature=temp,  # Uses 0.0 from DEFAULT_TEMPERATURE
-            )
+            try:
+                lm = create_deepseek_adapter(
+                    model=settings.LLM_MODEL,
+                    api_key=api_key,
+                    api_base=settings.DEEPSEEK_API_BASE,
+                    temperature=temp,
+                    use_v3_signature=True,
+                    strict_api_route=True,
+                )
+            except DeepSeekRouteConfigError:
+                lm = None
+                _warn_provider_unavailable(provider)
     elif provider == "openai":
         api_key = settings.resolve_api_key("OPENAI_API_KEY", "LLM_API_KEY")
         if not _is_locally_valid_key(api_key):
@@ -149,8 +161,11 @@ async def lifespan(app: FastAPI):
     else:
         raise ValueError(f"Unsupported LLM provider: {settings.LLM_PROVIDER}")
 
-    # Configure DSPy
-    dspy.settings.configure(lm=lm)
+    # Configure Legacy separately from the local structural NLaC path.
+    if provider == "deepseek":
+        dspy.settings.configure(lm=lm, adapter=DeepSeekNoFallbackChatAdapter())
+    else:
+        dspy.settings.configure(lm=lm)
     app.state.legacy_available = lm is not None
     app.state.nlac_available = True
     app.state.provider_auth_status = "not_verified"
@@ -165,10 +180,7 @@ async def lifespan(app: FastAPI):
     except (ConnectionError, OSError, RuntimeError) as e:
         logger.warning(f"Failed to initialize metrics repository: {type(e).__name__}: {e}")
 
-    logger.info(
-        "Legacy configured=%s; local NLaC available; provider auth not tested",
-        lm is not None,
-    )
+    logger.info("Legacy configured=%s; local NLaC available; provider auth not tested", lm is not None)
 
     yield
 
@@ -189,24 +201,34 @@ app.state.provider_auth_status = "not_verified"
 
 # Rate limiting setup
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, lambda req, exc: HTTPException(
-    status_code=429, detail="Rate limit exceeded. Please try again later."
-))
+
+
+async def rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={
+            "detail": "Rate limit exceeded. Please try again later.",
+            "error_code": "rate_limit_exceeded",
+        },
+    )
+
+
+app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
 app.add_middleware(SlowAPIMiddleware)
 
-# Add CORS middleware (never allow credentials with permissive defaults)
+# Restrict accepted Host headers (IPv4 loopback + localhost + TestClient)
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=["127.0.0.1", "localhost", "testserver"],
+)
+
+# Add CORS middleware (credentials are never allowed)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.parsed_cors_origins(),
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
-)
-
-# Restrict Host header to IPv4 loopback, localhost, and TestClient
-app.add_middleware(
-    TrustedHostMiddleware,
-    allowed_hosts=["127.0.0.1", "localhost", "testserver"],
 )
 
 # Add request ID middleware for tracing
@@ -277,12 +299,15 @@ async def health_check(
     if simulate == HealthState.UNAVAILABLE:
         raise HTTPException(status_code=503, detail="Service unavailable (simulated)")
 
+    legacy_ready = getattr(app.state, "legacy_available", False) is True
+
     if simulate == HealthState.DEGRADED:
         return {
             "status": "degraded",
             "provider": settings.LLM_PROVIDER,
             "model": settings.LLM_MODEL,
-            "dspy_configured": lm is not None,
+            "dspy_configured": legacy_ready,
+            "legacy_available": legacy_ready,
             "nlac_available": True,
             "provider_auth_status": "not_verified",
             "degradation_flags": {"knn_disabled": True}
@@ -292,7 +317,8 @@ async def health_check(
         "status": "healthy",
         "provider": settings.LLM_PROVIDER,
         "model": settings.LLM_MODEL,
-        "dspy_configured": lm is not None,
+        "dspy_configured": legacy_ready,
+        "legacy_available": legacy_ready,
         "nlac_available": True,
         "provider_auth_status": "not_verified",
     }
@@ -320,4 +346,4 @@ async def root():
 if __name__ == "__main__":
     from api.launcher import main
 
-    main()
+    main(sys.argv[1:])

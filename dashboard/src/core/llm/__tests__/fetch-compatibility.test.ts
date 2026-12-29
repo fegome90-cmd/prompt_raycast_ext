@@ -15,7 +15,7 @@ describe("Native Fetch Compatibility", () => {
     expect(typeof AbortSignal).toBe("function");
   });
 
-  test("fetch can make GET request", async () => {
+  test.skipIf(process.env.RUN_LIVE_TESTS !== "1")("fetch can make GET request", async () => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
 
@@ -43,12 +43,12 @@ describe("Native Fetch Compatibility", () => {
     }
   });
 
-  test("fetch can make POST request with JSON", async () => {
+  test.skipIf(process.env.RUN_LIVE_TESTS !== "1")("fetch can make POST request with JSON", async () => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
 
     try {
-      const response = await fetch("http://localhost:8000/api/v1/improve-prompt", {
+      const response = await fetch("http://localhost:8001/api/v1/improve-prompt", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

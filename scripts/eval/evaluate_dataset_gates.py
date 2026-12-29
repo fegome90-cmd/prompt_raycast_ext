@@ -27,7 +27,7 @@ from api.quality_gates import DEFAULT_TEMPLATES, GateSeverity, evaluate_output
 def evaluate_dataset(
     dataset_path: str,
     output_field: str = "outputs.improved_prompt",
-    template_id: str = "example_md",
+    template_id: str = "improved_prompt_md",
     limit: int = None
 ) -> dict[str, Any]:
     """
@@ -36,7 +36,7 @@ def evaluate_dataset(
     Args:
         dataset_path: Path to JSON dataset file
         output_field: Dot-notation path to output field in each entry
-        template_id: Template ID to use for evaluation
+        template_id: Template ID to use for evaluation (improved_prompt_md, example_md, etc.)
         limit: Max number of entries to evaluate (None = all)
 
     Returns:
@@ -169,7 +169,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", default="eval/dataset-evaluation-results.json", help="Output path for results")
     parser.add_argument("--output-field", default="outputs.improved_prompt", help="Dot-notation path to output field")
     parser.add_argument("--limit", type=int, help="Max entries to evaluate")
-    parser.add_argument("--template", default="example_md", help="Template ID to use")
+    parser.add_argument("--template", default="improved_prompt_md", help="Template ID to use (improved_prompt_md, example_md, etc.)")
 
     args = parser.parse_args()
 

@@ -6,11 +6,11 @@ import { improvePromptWithDSPy } from "../dspyPromptImprover";
 import { ollamaHealthCheck } from "../ollamaClient";
 import { DSPyPromptImproverClient } from "../dspyPromptImprover";
 
-describe("Native Fetch Integration", () => {
+describe.skipIf(process.env.RUN_LIVE_TESTS !== "1")("Native Fetch Integration", () => {
   describe("DSPy Backend", () => {
     test("can health check DSPy backend", async () => {
       const client = new DSPyPromptImproverClient({
-        baseUrl: "http://localhost:8000",
+        baseUrl: "http://localhost:8001",
         timeoutMs: 5000,
       });
 

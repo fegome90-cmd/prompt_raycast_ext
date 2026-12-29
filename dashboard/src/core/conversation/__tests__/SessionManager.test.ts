@@ -230,7 +230,7 @@ describe("SessionManager", () => {
       expect(updated.wizard.config.currentTurn).toBe(1);
     });
 
-    it("should complete wizard when max turns reached", async () => {
+    it("should stop questions without marking generation complete when max turns reached", async () => {
       const session = await SessionManager.createSession("test", "structured", "dspy", "always", 1, {
         intent: "generate",
         complexity: "SIMPLE",
@@ -239,7 +239,8 @@ describe("SessionManager", () => {
 
       const updated = await SessionManager.appendUserMessage(session.id, "response");
 
-      expect(updated.wizard.resolved).toBe(true);
+      expect(updated.wizard.resolved).toBe(false);
+      expect(SessionManager.shouldContinueWizard(updated)).toBe(false);
     });
   });
 
@@ -303,6 +304,19 @@ describe("SessionManager", () => {
     });
   });
 
+  it("resolves a completed reply with unknown confidence, preserving previous ambiguity analysis", async () => {
+    const session = await SessionManager.createSession("synthetic", "structured", "dspy", "always", 2, {
+      intent: "generate",
+      complexity: "SIMPLE",
+      confidence: 0.5,
+    });
+    const prior = session.wizard.ambiguityScore;
+    const updated = await SessionManager.appendAssistantMessage(session.id, "Synthetic answer", { isAmbiguous: false });
+    expect(updated.wizard.resolved).toBe(true);
+    expect(updated.wizard.ambiguityScore).toBe(prior);
+    expect(updated.messages.at(-1)?.metadata?.confidence).toBeUndefined();
+  });
+
   describe("getRemainingTurns", () => {
     it("should return remaining turns", async () => {
       const session = await SessionManager.createSession("test", "structured", "dspy", "always", 3, {
@@ -333,7 +347,7 @@ describe("SessionManager", () => {
   });
 
   describe("extractFinalPrompt", () => {
-    it("should extract last assistant message starting with #", async () => {
+    it("should extract the completed last assistant reply", async () => {
       const session = await SessionManager.createSession("test", "structured", "dspy", "off", 2, {
         intent: "explain",
         complexity: "SIMPLE",
@@ -355,7 +369,7 @@ describe("SessionManager", () => {
       expect(extracted).toBe("# Optimized prompt");
     });
 
-    it("should return null when no prompt starts with #", async () => {
+    it("should extract a completed prompt without a markdown heading", async () => {
       const session = await SessionManager.createSession("test", "structured", "dspy", "off", 2, {
         intent: "explain",
         complexity: "SIMPLE",
@@ -369,7 +383,7 @@ describe("SessionManager", () => {
 
       const extracted = SessionManager.extractFinalPrompt(session);
 
-      expect(extracted).toBeNull();
+      expect(extracted).toBe("Regular message");
     });
   });
 

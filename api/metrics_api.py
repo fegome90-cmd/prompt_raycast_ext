@@ -12,7 +12,9 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+
+from api.rate_limiter import limiter
 
 from hemdov.domain.metrics.analyzers import (
     MetricsAnalyzer,
@@ -98,7 +100,9 @@ async def get_metrics_repository() -> SQLiteMetricsRepository:
 
 
 @router.get("/summary")
+@limiter.limit("60/minute")
 async def get_metrics_summary(
+    request: Request,
     repo: SQLiteMetricsRepository = Depends(get_metrics_repository),
 ) -> dict[str, Any]:
     """
@@ -167,7 +171,9 @@ async def get_metrics_summary(
 
 
 @router.get("/trends")
+@limiter.limit("60/minute")
 async def get_trends(
+    request: Request,
     days: int = Query(7, ge=1, le=90, description="Number of days to analyze"),
     repo: SQLiteMetricsRepository = Depends(get_metrics_repository),
 ) -> dict[str, Any]:
@@ -244,7 +250,9 @@ async def get_trends(
 
 
 @router.post("/compare")
+@limiter.limit("60/minute")
 async def compare_metrics(
+    request: Request,
     group_a: str = Query(..., description="Filter for group A (e.g., 'model:haiku')"),
     group_b: str = Query(..., description="Filter for group B (e.g., 'model:sonnet')"),
     repo: SQLiteMetricsRepository = Depends(get_metrics_repository),

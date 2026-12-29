@@ -83,13 +83,41 @@ Selected this role for expertise in software architecture and the framework for 
 dspy.settings.configure(lm=MockLM())
 
 # Now import main - DSPy is already configured
+import api.prompt_improver_api as api_module
 from api.main import app
+from api.rate_limiter import limiter
 
 
 @pytest.fixture
 def client():
-    """Create test client for FastAPI app."""
-    return TestClient(app)
+    """Create test client for FastAPI app with DB and rate-limit isolation."""
+    limiter.reset()
+    had_legacy_available = hasattr(app.state, "legacy_available")
+    previous_legacy_available = getattr(app.state, "legacy_available", False)
+    app.state.legacy_available = True
+
+    fake_repo = AsyncMock()
+    fake_repo.save = AsyncMock(return_value=None)
+
+    async def _isolated_get_repository(settings):
+        if not settings.SQLITE_ENABLED:
+            return None
+        if not await api_module._circuit_breaker.should_attempt():
+            return None
+        return fake_repo
+
+    try:
+        with patch(
+            "api.prompt_improver_api.get_repository",
+            side_effect=_isolated_get_repository,
+        ):
+            yield TestClient(app)
+    finally:
+        limiter.reset()
+        if had_legacy_available:
+            app.state.legacy_available = previous_legacy_available
+        else:
+            delattr(app.state, "legacy_available")
 
 
 @pytest.fixture
@@ -437,24 +465,29 @@ class TestPersistenceDisabled:
             api_module._circuit_breaker = mock_breaker
 
             try:
-                # Make request
-                response = client.post(
-                    "/api/v1/improve-prompt",
-                    json={
-                        "idea": "Design testing strategy",
-                        "context": "QA team needs comprehensive testing approach"
-                    }
-                )
+                from hemdov.infrastructure.config import Settings
 
-                # Assert response is still successful
-                assert response.status_code == 200
-                data = response.json()
-                assert "improved_prompt" in data
-                assert "role" in data
-                assert "directive" in data
+                with patch('api.prompt_improver_api.container') as mock_container:
+                    mock_container.get.return_value = Settings(SQLITE_ENABLED=True)
 
-                # Verify circuit breaker was checked
-                mock_breaker.should_attempt.assert_called()
+                    # Make request
+                    response = client.post(
+                        "/api/v1/improve-prompt",
+                        json={
+                            "idea": "Design testing strategy",
+                            "context": "QA team needs comprehensive testing approach"
+                        }
+                    )
+
+                    # Assert response is still successful
+                    assert response.status_code == 200
+                    data = response.json()
+                    assert "improved_prompt" in data
+                    assert "role" in data
+                    assert "directive" in data
+
+                    # Verify circuit breaker was checked
+                    mock_breaker.should_attempt.assert_called()
             finally:
                 # Restore original circuit breaker
                 api_module._circuit_breaker = original_breaker

@@ -50,7 +50,7 @@ def generate_markdown_report(
 
 **Date:** {datetime.now().strftime('%Y-%m-%d')}
 **Dataset:** fewshot-train.json (sample of {results['total_evaluated']} entries)
-**Template:** example_md
+**Template:** improved_prompt_md (DSPy prompt improvement)
 **Purpose:** Analyze gate effectiveness and identify threshold tuning opportunities
 
 ---
@@ -106,12 +106,12 @@ def generate_markdown_report(
 This evaluation used the following approach:
 
 1. **Sample Selection:** Random sample of {results['total_evaluated']} entries from fewshot-train.json
-2. **Template:** Used `example_md` template for all evaluations (expects code blocks)
+2. **Template:** Used `improved_prompt_md` template for all evaluations (validates structured prompt sections)
 3. **Gates Executed:** All v0.1 (format+completeness) and v0.2 (anti-trampa) gates
 4. **Analysis:** Identified gates with >50% fail rate as candidates for threshold relaxation
 
 **Limitations:**
-- Only one template type tested (example_md)
+- Only one template type tested (improved_prompt_md for DSPy output)
 - Dataset may not be representative of production usage
 - Threshold recommendations are heuristic - requires validation
 
