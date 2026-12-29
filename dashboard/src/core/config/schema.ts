@@ -277,7 +277,7 @@ export function validateConfig(config: unknown): AppConfig {
   const result = AppConfigSchema.safeParse(config);
 
   if (!result.success) {
-    const errors = result.error.errors
+    const errors = result.error.issues
       .map((err) => {
         const path = err.path.join(".");
         const message = err.message;

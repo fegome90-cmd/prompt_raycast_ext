@@ -156,7 +156,7 @@ export const DSPyResponseSchema = z.object({
   backend: z.string().nullish(),
   strategy: z.string().nullish(),
   metrics_warning: z.string().nullish(),
-  degradation_flags: z.record(z.boolean()).optional(),
+  degradation_flags: z.record(z.string(), z.boolean()).optional(),
   strategy_meta: z
     .object({
       mode: z.string().nullish(),

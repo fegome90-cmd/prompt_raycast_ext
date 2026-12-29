@@ -80,7 +80,7 @@ const MetricsSchema = z.object({
       tag: z.number().default(0),
       scan: z.number().default(0),
     })
-    .default({}),
+    .prefault({}),
   repairTriggerRate: z.number().default(0),
   repairSuccessRate: z.number().default(0),
   repairJsonParseOkRate: z.number().default(0),
@@ -114,7 +114,7 @@ const MetricsSchema = z.object({
       dominantSenseRate: z.number().default(0),
       stabilityScore: z.number().default(1),
     })
-    .default({}),
+    .prefault({}),
 
   skillUsed: z.string().default("core"),
 });
@@ -363,8 +363,8 @@ class Evaluator {
               if (wrapper.usedExtraction) {
                 this.extractionUsed++;
                 const method = wrapper.extractionMethod || "scan";
-                if (method in this.extractionMethods) {
-                  this.extractionMethods[method as keyof typeof this.extractionMethods]++;
+                if (method === "fence" || method === "tag" || method === "scan") {
+                  this.extractionMethods[method]++;
                 }
               }
             }
@@ -519,8 +519,8 @@ class Evaluator {
       if (metadata.usedExtraction) {
         this.extractionUsed++;
         const method = metadata.extractionMethod || "scan";
-        if (method in this.extractionMethods) {
-          this.extractionMethods[method as keyof typeof this.extractionMethods]++;
+        if (method === "fence" || method === "tag" || method === "scan") {
+          this.extractionMethods[method]++;
         }
       }
 
@@ -619,7 +619,7 @@ class Evaluator {
     }
 
     // 6. Confidence must meet minimum
-    if (result.confidence < testCase.asserts.minConfidence) {
+    if (result.confidence !== undefined && result.confidence < testCase.asserts.minConfidence) {
       return {
         success: false,
         reason: `Confidence too low: ${result.confidence} < ${testCase.asserts.minConfidence}`,
