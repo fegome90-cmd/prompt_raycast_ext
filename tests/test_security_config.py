@@ -472,6 +472,56 @@ async def test_lifespan_cloud_provider_unavailable_is_recoverable(
     assert secret_marker not in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_lifespan_dspy_disables_cache_before_settings_configure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(main_module.settings, "SQLITE_ENABLED", False, raising=False)
+    monkeypatch.setattr(main_module.settings, "EXECUTION_ENGINE", "dspy", raising=False)
+    monkeypatch.setattr(main_module.settings, "LLM_PROVIDER", "ollama", raising=False)
+    monkeypatch.setattr(main_module.settings, "LLM_MODEL", "synthetic-model", raising=False)
+    monkeypatch.setattr(main_module, "lm", main_module.lm)
+    monkeypatch.setattr(app.state, "legacy_available", getattr(app.state, "legacy_available", False))
+    monkeypatch.setattr(app.state, "nlac_available", getattr(app.state, "nlac_available", True))
+    monkeypatch.setattr(
+        app.state, "provider_auth_status", getattr(app.state, "provider_auth_status", "not_verified")
+    )
+
+    events: list[str] = []
+    cache_kwargs: list[dict[str, Any]] = []
+
+    def fake_configure_cache(**kwargs: Any) -> None:
+        events.append("configure_cache")
+        cache_kwargs.append(kwargs)
+
+    def fake_settings_configure(*args: Any, **kwargs: Any) -> None:
+        events.append("settings_configure")
+
+    with (
+        patch.object(
+            main_module.dspy, "configure_cache", side_effect=fake_configure_cache
+        ) as mock_configure_cache,
+        patch.object(
+            type(main_module.dspy.settings), "configure", side_effect=fake_settings_configure
+        ),
+        patch("api.main.create_ollama_adapter", return_value=object()),
+        patch("api.main.SQLiteMetricsRepository.initialize", new_callable=AsyncMock),
+        patch("api.main.container.register"),
+        patch("api.main.container.shutdown", new_callable=AsyncMock),
+    ):
+        async with main_module.lifespan(app):
+            pass
+
+    mock_configure_cache.assert_called_once_with(
+        enable_disk_cache=False, enable_memory_cache=False
+    )
+    assert cache_kwargs == [{"enable_disk_cache": False, "enable_memory_cache": False}]
+    assert events == ["configure_cache", "settings_configure"]
+
+
 # ---------------------------------------------------------------------------
 # DeepSeek adapter
 # ---------------------------------------------------------------------------
@@ -551,6 +601,47 @@ def test_deepseek_adapter_masks_repr_and_strict_requires_plain_str() -> None:
                 strict_api_route=True,
             )
         sdk.assert_not_called()
+
+
+def test_deepseek_legacy_call_never_invokes_orjson_dumps() -> None:
+    secret = "sk-" + "synthetic-orjson-guard-secret-0123456789"
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _completion_response()
+
+    def client_factory(**kwargs: Any) -> httpx.Client:
+        return httpx.Client(transport=httpx.MockTransport(handler), **kwargs)
+
+    with (
+        patch.object(direct_deepseek, "DefaultHttpxClient", side_effect=client_factory),
+        patch("orjson.dumps", side_effect=AssertionError("orjson.dumps must not be called")),
+    ):
+        adapter_v2 = DeepSeekDSPyAdapter(
+            model="deepseek-flash",
+            api_key=secret,
+            api_base="https://api.deepseek.com",
+            temperature=0.0,
+            use_v3_signature=False,
+            strict_api_route=True,
+        )
+        adapter_v3 = DeepSeekDSPyAdapter(
+            model="deepseek-flash",
+            api_key=secret,
+            api_base="https://api.deepseek.com",
+            temperature=0.0,
+            use_v3_signature=True,
+            strict_api_route=True,
+        )
+        try:
+            assert adapter_v2(prompt="synthetic prompt") == "synthetic improved"
+            assert adapter_v3(prompt="synthetic prompt") == ["synthetic improved"]
+        finally:
+            adapter_v2.client.close()
+            adapter_v3.client.close()
+
+    assert len(requests) == 2
 
 
 @pytest.mark.parametrize("exc_kind", ["auth", "status_retry"])
