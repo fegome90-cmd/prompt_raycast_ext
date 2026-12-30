@@ -7,7 +7,7 @@ echo ""
 echo "Input: 'Create a sorting function in Python'"
 echo ""
 
-API_URL="http://localhost:8000/api/v1/improve-prompt"
+API_URL="http://localhost:8001/api/v1/improve-prompt"
 IDEA='{"idea": "Create a sorting function in Python"}'
 
 success=0
