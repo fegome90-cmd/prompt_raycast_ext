@@ -1,6 +1,0 @@
-{
-  "dependencies": {
-    "@raycast/utils": "^2.2.2",
-    "async-mutex": "^0.5.0"
-  }
-}

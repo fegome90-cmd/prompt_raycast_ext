@@ -139,6 +139,10 @@ async def lifespan(app: FastAPI):
         app.state.improve_prompt_use_case = use_case
         app.state.legacy_available = registry.is_default_available()
     else:
+        # Unconditionally disable DSPy caches before configuring settings so
+        # any cache lookup returns early without touching orjson serialization.
+        dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)
+
         # Initialize DSPy with appropriate LM
         provider = settings.LLM_PROVIDER.lower()
         temp = DEFAULT_TEMPERATURE.get(provider, 0.0)
