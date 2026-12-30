@@ -1,6 +1,11 @@
 """Built-in prompt instructions for the direct LLM engine."""
 
+import json
+
+from hemdov.domain.value_objects import PromptDemo
+
 INSTRUCTION_VERSION = "direct-v1"
+DEFAULT_MAX_BUNDLE_DEMOS = 2
 
 SYSTEM_PROMPT_SIMPLE = """You transform a user's raw idea into a concise, high-quality structured prompt following the Architect pattern: Role + Directive + Framework + Guardrails.
 
@@ -27,15 +32,45 @@ Return ONLY a single valid JSON object with no markdown fences and no surroundin
 - "confidence": number between 0.0 and 1.0 representing confidence in prompt quality"""
 
 
-def build_user_prompt(original_idea: str, context: str) -> str:
+def build_user_prompt(
+    original_idea: str,
+    context: str,
+    *,
+    demos: tuple[PromptDemo, ...] = (),
+) -> str:
     """Build the user prompt sent to the structured LLM."""
     if context.strip():
-        return (
+        base = (
             f"Original Idea:\n{original_idea}\n\n"
             f"Additional Context:\n{context}\n\n"
             "Respond with a single JSON object."
         )
+    else:
+        base = (
+            f"Original Idea:\n{original_idea}\n\n"
+            "Respond with a single JSON object."
+        )
+    if not demos:
+        return base
+
+    blocks: list[str] = []
+    for index, demo in enumerate(demos, start=1):
+        payload_json = json.dumps(
+            demo.to_example_payload(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        lines = [f"Example {index}:", "Original Idea:", demo.original_idea]
+        if demo.context.strip():
+            lines.extend(["", "Additional Context:", demo.context.strip()])
+        lines.extend(["", "Expected JSON:", payload_json])
+        blocks.append("\n".join(lines))
+
     return (
-        f"Original Idea:\n{original_idea}\n\n"
-        "Respond with a single JSON object."
+        "Reference Examples (follow the exact JSON schema and field constraints):"
+        "\n\n"
+        + "\n\n".join(blocks)
+        + "\n\n---\n\n"
+        + base
     )

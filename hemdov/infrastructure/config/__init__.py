@@ -69,6 +69,9 @@ class Settings(BaseSettings):
     EXECUTION_ENGINE: Literal["dspy", "direct"] = "dspy"
     LLM_PROFILES_PATH: str | None = None
     LLM_DEFAULT_PROFILE: str | None = None
+    PROMPT_BUNDLE_PATH: str | None = None
+    PROMPT_BUNDLE_SHA256: str | None = None
+    PROMPT_BUNDLE_MAX_DEMOS: int = Field(default=2, ge=0, le=5)
     PERSISTENCE_TIMEOUT_SECONDS: float = Field(
         default=2.0, gt=0.0, allow_inf_nan=False
     )

@@ -20,8 +20,10 @@ if _REPO_ROOT not in sys.path:
 
 import uvicorn
 
+from hemdov.application.prompt_instructions import INSTRUCTION_VERSION
 from hemdov.infrastructure.config import Settings, is_allowed_bind_host, settings
 from hemdov.infrastructure.llm.profile_loader import load_profiles
+from hemdov.infrastructure.llm.prompt_bundle_loader import load_prompt_bundle
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,9 @@ def validate_engine_startup(settings: Settings) -> None:
     """Fail closed on invalid engine startup configuration before binding."""
     if settings.EXECUTION_ENGINE == "direct":
         load_profiles(settings)
+        load_prompt_bundle(
+            settings, expected_instruction_version=INSTRUCTION_VERSION
+        )
 
 
 def main(argv: list[str] | None = None) -> None:

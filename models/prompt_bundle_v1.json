@@ -1,0 +1,163 @@
+{
+  "bundle_id": "prompt-bundle-v1",
+  "content_sha256": "a176acf6bcce17f2d167557dab8a10fc31339f0df7c5c583886559cc85c88ec2",
+  "created_at": "2026-12-30T00:00:00Z",
+  "demos": [
+    {
+      "complexity": "simple",
+      "confidence": 0.88,
+      "context": "",
+      "demo_id": "simple-001",
+      "directive": "Diagnosticar y ajustar una consulta SQL lenta con planes de ejecución e índices",
+      "framework": "role-playing",
+      "guardrails": [
+        "No inventes tablas ni columnas",
+        "Pedí el plan de ejecución si falta",
+        "Limita la respuesta a pasos concretos"
+      ],
+      "improved_prompt": "Actuá como analista de bases de datos. Explicá cómo diagnosticar y ajustar una consulta SQL lenta usando planes de ejecución e índices. Mantené la respuesta breve y accionable.",
+      "original_idea": "Ajustá esta consulta SQL lenta",
+      "reasoning": "Se eligió un rol explícito y un alcance acotado para una solicitud simple de optimización.",
+      "role": "Analista de bases de datos"
+    },
+    {
+      "complexity": "simple",
+      "confidence": 0.9,
+      "context": "",
+      "demo_id": "simple-002",
+      "directive": "Write a concise incident postmortem summary",
+      "framework": "general",
+      "guardrails": [
+        "Stay factual and avoid speculation",
+        "Do not include sensitive customer details",
+        "Keep the summary under 200 words"
+      ],
+      "improved_prompt": "Summarize the incident postmortem in plain language with a clear timeline, root cause, impact, and follow-up actions. Keep it concise and factual.",
+      "original_idea": "Write a short incident postmortem summary",
+      "reasoning": "The request is short and self-contained, so a general framework with explicit brevity constraints is sufficient.",
+      "role": "Technical writer"
+    },
+    {
+      "complexity": "simple",
+      "confidence": 0.86,
+      "context": "",
+      "demo_id": "simple-003",
+      "directive": "Crear un checklist de release ordenado y verificable",
+      "framework": "chain-of-thought",
+      "guardrails": [
+        "Ordená los pasos cronológicamente",
+        "No omitas la verificación del changelog",
+        "Pedí confirmación antes de publicar"
+      ],
+      "improved_prompt": "Armá un checklist de release paso a paso: verificar versiones, revisar el changelog, validar pruebas y confirmar el despliegue. Mostrá el razonamiento en orden antes de la lista final.",
+      "original_idea": "Hacé un checklist para el release",
+      "reasoning": "Un checklist se beneficia de un razonamiento secuencial explícito con verificación final.",
+      "role": "Ingeniero de release"
+    },
+    {
+      "complexity": "moderate",
+      "confidence": 0.84,
+      "context": "Handsets roam between Wi-Fi and cellular links, so half-open sockets must be detected quickly without triggering reconnect storms.",
+      "demo_id": "moderate-001",
+      "directive": "Design a WebSocket heartbeat and exponential-backoff reconnection policy",
+      "framework": "tree-of-thoughts",
+      "guardrails": [
+        "Compare at least two heartbeat approaches",
+        "Define the backoff cap and jitter rule explicitly",
+        "Account for half-open sockets during network handoff"
+      ],
+      "improved_prompt": "Weigh two or three heartbeat and reconnection designs for the mobile chat client, compare their failure modes under flaky networks, and choose a staged policy with a clear backoff cap and jitter rule. Explain the trade-offs before the final recommendation.",
+      "original_idea": "Plan a WebSocket heartbeat and exponential-backoff reconnection policy for a mobile chat client",
+      "reasoning": "Several heartbeat and backoff designs behave differently under flaky mobile connectivity, so exploring alternatives before deciding improves resilience.",
+      "role": "Realtime networking engineer"
+    },
+    {
+      "complexity": "moderate",
+      "confidence": 0.82,
+      "context": "Hoy una pantalla muestra todos los registros de una sola vez.",
+      "demo_id": "moderate-002",
+      "directive": "Dividir la migración a paginación por cursor en fases verificables",
+      "framework": "decomposition",
+      "guardrails": [
+        "Mantené compatibilidad durante la transición",
+        "Definí un criterio de salida por fase",
+        "No propongas un corte directo sin respaldo"
+      ],
+      "improved_prompt": "Descomponé la migración a paginación por cursor en fases pequeñas: contrato del esquema, compatibilidad temporal, cambios de cliente y pruebas de regresión. Presentá cada fase con su entregable y criterio de salida.",
+      "original_idea": "Divide en pasos la migración de un esquema GraphQL hacia paginación por cursor",
+      "reasoning": "La migración combina cambios coordinados en esquema y clientes, por lo que conviene descomponerla en entregables verificables.",
+      "role": "Arquitecto de APIs GraphQL"
+    },
+    {
+      "complexity": "moderate",
+      "confidence": 0.87,
+      "context": "They understand basic syntax but keep struggling with lifetimes in small functions and borrowed values.",
+      "demo_id": "moderate-003",
+      "directive": "Coach a junior developer on ownership, borrowing, and lifetimes",
+      "framework": "role-playing",
+      "guardrails": [
+        "Use one small example at a time",
+        "Explain compiler errors in plain language",
+        "Do not write unsafe code as a shortcut"
+      ],
+      "improved_prompt": "Act as a patient Rust mentor. Guide the junior developer through ownership, borrowing, and lifetimes using a small example, ask one diagnostic question, and then provide a corrected snippet with an explanation of the compiler error.",
+      "original_idea": "Mentor a junior developer on Rust ownership and borrowing rules",
+      "reasoning": "A mentoring context benefits from an explicit teacher role and a guided example instead of a direct answer dump.",
+      "role": "Patient Rust mentor"
+    },
+    {
+      "complexity": "complex",
+      "confidence": 0.8,
+      "context": "El servicio corre con doce réplicas distribuidas en tres zonas, tiene un presupuesto de error de una réplica durante picos y el equipo de plataforma programa reinicios nocturnos cada semana. Los drenajes actuales dejan conexiones colgadas y no existe un runbook claro para validar el presupuesto antes de cada ventana.",
+      "demo_id": "complex-001",
+      "directive": "Auditar y rediseñar el PodDisruptionBudget y el procedimiento de drenaje de un servicio crítico",
+      "framework": "decomposition",
+      "guardrails": [
+        "No propongas drenar más de una réplica a la vez",
+        "Incluí verificación previa y posterior a cada ventana",
+        "Documentá el rollback antes de ejecutar cambios"
+      ],
+      "improved_prompt": "Actuá como ingeniero de confiabilidad de Kubernetes. Descomponé la revisión del PodDisruptionBudget en diagnóstico, ajuste de réplicas mínimas, validación por zonas, procedimiento de drenaje y plan de rollback. Incluí comandos de verificación y criterios de aceptación para cada paso.",
+      "original_idea": "Revisá la configuración de PodDisruptionBudget de un clúster Kubernetes para un servicio crítico y proponé una estrategia de actualización segura que contemple réplicas mínimas, tolerancia a fallos zonales, ventanas de mantenimiento y pruebas de drenaje de nodos sin interrumpir el tráfico de producción.",
+      "reasoning": "La revisión toca presupuestos, topología, drenaje y operación; descomponerla en fases con verificaciones reduce el riesgo de interrupción.",
+      "role": "Ingeniero de confiabilidad de Kubernetes"
+    },
+    {
+      "complexity": "complex",
+      "confidence": 0.81,
+      "context": "A fleet of regional edge proxies terminates TLS for payment traffic; certificates are issued by an internal private CA, old roots stay pinned by legacy devices, and misconfigured bundles have caused production outages during prior rotations.",
+      "demo_id": "complex-002",
+      "directive": "Compare rotation strategies and recommend a zero-downtime mTLS trust-bundle rollout",
+      "framework": "tree-of-thoughts",
+      "guardrails": [
+        "Preserve a valid trust path for legacy pinned roots",
+        "Never rotate leaf certificates and roots in the same step",
+        "Define measurable canary checks before fleet-wide rollout"
+      ],
+      "improved_prompt": "Act as an edge security architect. Explore at least three sequencing strategies for rotating mTLS certificates and trust bundles across the proxy fleet, compare their risk of trust gaps, revocation mistakes, and rollout stalls, and recommend a phased plan with explicit verification gates and rollback triggers.",
+      "original_idea": "Plan zero-downtime mTLS certificate rotation and trust-bundle rollout across edge proxies, covering dual trust windows, key custody, revocation sequencing, canary verification, and rollback triggers for every phase of the rotation.",
+      "reasoning": "Trust rotation touches certificate authority sequencing, legacy pinning, and proxy rollout risk, so comparing explicit branches before choosing a plan reduces outage risk.",
+      "role": "Edge security architect"
+    },
+    {
+      "complexity": "complex",
+      "confidence": 0.79,
+      "context": "La experiencia nueva reemplaza un flujo existente que genera la mayor parte de los ingresos. El sistema de flags no soporta pruebas A/B nativas, las métricas de negocio llegan con quince minutos de retraso y el equipo de guardia debe poder desactivar el cambio sin desplegar código nuevamente.",
+      "demo_id": "complex-003",
+      "directive": "Diseñar un plan de despliegue progresivo con feature flags y rollback automático",
+      "framework": "chain-of-thought",
+      "guardrails": [
+        "Definí umbrales numéricos de rollback",
+        "Considerá el retraso de métricas de quince minutos",
+        "Asigná un responsable por cada punto de decisión"
+      ],
+      "improved_prompt": "Planificá el despliegue progresivo de la nueva búsqueda guiando el razonamiento paso a paso: porcentajes iniciales, segmentos de riesgo, métricas de guardia, umbrales de rollback y responsables por turno. Terminá con una tabla de hitos para las dos primeras semanas.",
+      "original_idea": "Diseñá un plan de despliegue progresivo con feature flags para una nueva experiencia de búsqueda que incluya segmentación por porcentaje, métricas de guardia, criterios de rollback automático y coordinación entre equipos de producto e infraestructura durante las primeras dos semanas.",
+      "reasoning": "El lanzamiento exige decisiones encadenadas con dependencias temporales y métricas retrasadas, por lo que un razonamiento secuencial explícito aclara los hitos.",
+      "role": "Líder de lanzamiento de producto"
+    }
+  ],
+  "instruction_version": "direct-v1",
+  "schema_version": "1.0",
+  "source_dataset": "curated-bilingual-seed-v1"
+}

@@ -4,6 +4,10 @@ Provider pricing table for LLM cost calculation.
 This layer owns pricing data to keep the domain layer free from
 infrastructure concerns (hexagonal architecture).
 
+All values in ``PRICING_TABLE`` are **USD per 1,000 tokens** for each
+rate entry: ``{"input": float, "output": float}`` plus an optional
+``"cache_hit": float`` rate.
+
 Original provider estimates verified 2026-07-25.
 DeepSeek Flash aliases use peak estimates verified 2026-12-28, not settled charges.
 No time-dependent off-peak discount is applied.
@@ -12,6 +16,7 @@ No time-dependent off-peak discount is applied.
 # USD per 1K tokens, conservative peak estimates (DeepSeek API pricing, 2026-12-28).
 _DEEPSEEK_FLASH_PEAK_RATES = {"input": 0.0003, "output": 0.0012, "cache_hit": 0.000006}
 
+# Each provider maps model IDs to USD-per-1,000-token rate dicts.
 PRICING_TABLE: dict[str, dict[str, dict[str, float]]] = {
     "anthropic": {
         "claude-haiku-4-5-20251001": {"input": 0.00008, "output": 0.00024},  # per 1K tokens
@@ -43,4 +48,29 @@ PRICING_TABLE: dict[str, dict[str, dict[str, float]]] = {
     },
 }
 
-__all__ = ["PRICING_TABLE"]
+def resolve_rates(provider: str, model: str) -> dict[str, float] | None:
+    """Return a fresh USD-per-1,000-token rate dict for an exact pair.
+
+    Provider names are matched case-insensitively with surrounding whitespace
+    stripped; model IDs are trimmed but matched exactly (so LiteLLM-prefixed
+    IDs such as ``"deepseek/deepseek-flash"`` fail closed with ``None``).
+    Only Ollama accepts an arbitrary non-empty model ID, falling back to its
+    ``"default"`` row. Unknown providers or models return ``None``.
+    """
+    provider_key = provider.strip().lower()
+    model_key = model.strip()
+    provider_rates = PRICING_TABLE.get(provider_key)
+    if provider_rates is None:
+        return None
+    if model_key in provider_rates:
+        return dict(provider_rates[model_key])
+    if (
+        provider_key == "ollama"
+        and model_key
+        and "default" in provider_rates
+    ):
+        return dict(provider_rates["default"])
+    return None
+
+
+__all__ = ["PRICING_TABLE", "resolve_rates"]

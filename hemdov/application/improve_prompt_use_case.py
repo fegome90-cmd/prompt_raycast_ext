@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from hemdov.application.prompt_instructions import (
+    DEFAULT_MAX_BUNDLE_DEMOS,
     INSTRUCTION_VERSION,
     SYSTEM_PROMPT_MODERATE,
     SYSTEM_PROMPT_SIMPLE,
@@ -33,6 +34,7 @@ from hemdov.application.prompt_instructions import (
 )
 from hemdov.domain.entities.prompt_artifact import PromptArtifact
 from hemdov.domain.entities.prompt_history import PromptHistory
+from hemdov.domain.errors import PromptBundleError
 from hemdov.domain.errors.llm_exceptions import (
     LLMAuthenticationError,
     LLMIncompleteResponseError,
@@ -64,6 +66,7 @@ from hemdov.domain.services.prompt_response_helpers import (
     generate_stable_prompt_id,
     truncate_improved_prompt,
 )
+from hemdov.domain.value_objects import PromptBundle
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +123,21 @@ class ImprovePromptUseCase:
         inference_timeout_seconds: float = 115.0,
         persistence_timeout_seconds: float = 2.0,
         sqlite_enabled: bool = True,
+        prompt_bundle: PromptBundle | None = None,
+        max_bundle_demos: int = DEFAULT_MAX_BUNDLE_DEMOS,
     ) -> None:
+        if type(max_bundle_demos) is not int or not (0 <= max_bundle_demos <= 5):
+            raise PromptBundleError(
+                "max_bundle_demos must be an integer between 0 and 5"
+            )
+        if prompt_bundle is not None and not isinstance(prompt_bundle, PromptBundle):
+            raise PromptBundleError("prompt_bundle must be a PromptBundle or None")
+        if (
+            prompt_bundle is not None
+            and prompt_bundle.instruction_version != INSTRUCTION_VERSION
+        ):
+            raise PromptBundleError("PromptBundle instruction_version mismatch")
+
         self._registry = registry
         self._inference_breaker = inference_breaker
         self._persistence_breaker = persistence_breaker
@@ -131,6 +148,8 @@ class ImprovePromptUseCase:
         self._inference_timeout_seconds = inference_timeout_seconds
         self._persistence_timeout_seconds = persistence_timeout_seconds
         self._sqlite_enabled = sqlite_enabled
+        self._prompt_bundle = prompt_bundle
+        self._max_bundle_demos = max_bundle_demos
 
     async def _acquire_persistence_admission(
         self, timeout: float
@@ -231,7 +250,14 @@ class ImprovePromptUseCase:
             max_length = 2000
             add_suffix = False
 
-        user_prompt = build_user_prompt(cmd.idea, cmd.context)
+        demos = (
+            self._prompt_bundle.select_demos(
+                complexity, max_demos=self._max_bundle_demos
+            )
+            if self._prompt_bundle is not None
+            else ()
+        )
+        user_prompt = build_user_prompt(cmd.idea, cmd.context, demos=demos)
         prompt_id = generate_stable_prompt_id(cmd.idea, cmd.context, cmd.mode)
         request_id = cmd.request_id or prompt_id
 
@@ -623,6 +649,11 @@ class ImprovePromptUseCase:
                 "engine": "direct",
                 "profile": resolved_profile_id,
                 "instruction_version": INSTRUCTION_VERSION,
+                **(
+                    {"bundle_id": self._prompt_bundle.bundle_id}
+                    if self._prompt_bundle is not None
+                    else {}
+                ),
             },
             metrics_warning=metrics_warning,
             degradation_flags={
