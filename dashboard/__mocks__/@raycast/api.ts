@@ -23,7 +23,7 @@ export const environment = {
   extensionName: "test-extension",
 };
 export const getPreferenceValues = vi.fn(() => ({
-  dspyBaseUrl: "http://localhost:8000",
+  dspyBaseUrl: "http://localhost:8001",
   ollamaBaseUrl: "http://localhost:11434",
   executionMode: "nlac",
   model: "test-model",

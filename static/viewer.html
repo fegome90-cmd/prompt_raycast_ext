@@ -59,7 +59,7 @@
             console.error(`${context}:`, e);
             // Distinguish network errors from HTTP errors
             if (e instanceof TypeError && e.message.includes('fetch')) {
-                showError('Cannot connect to server. Check that backend is running on port 8000.');
+                showError('Cannot connect to server. Check that backend is running on port 8001.');
             } else {
                 showError(`${context}: ${e.message}`);
             }

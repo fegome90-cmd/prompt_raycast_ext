@@ -11,7 +11,7 @@ echo "🔍 Checking Raycast localhost permission..."
 
 if grep -q "$REQUIRED_PERMISSION" "$PACKAGE_JSON"; then
     echo "✅ Localhost permission is present in package.json"
-    echo "   Extension can connect to http://localhost:8000"
+    echo "   Extension can connect to http://localhost:8001"
     exit 0
 else
     echo "❌ CRITICAL: Localhost permission MISSING from package.json"
