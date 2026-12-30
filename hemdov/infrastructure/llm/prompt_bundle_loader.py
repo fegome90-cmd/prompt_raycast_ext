@@ -73,7 +73,11 @@ def load_prompt_bundle(
     candidate = Path(raw_path)
     target = candidate if candidate.is_absolute() else _REPO_ROOT / raw_path
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(str(target), flags)
     except OSError:
@@ -115,7 +119,9 @@ def load_prompt_bundle(
 
     try:
         parsed = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
-    except (json.JSONDecodeError, RecursionError):
+    except PromptBundleError:
+        raise
+    except (json.JSONDecodeError, RecursionError, ValueError):
         raise PromptBundleError("Prompt bundle is not valid JSON") from None
 
     bundle = PromptBundle.from_dict(parsed)

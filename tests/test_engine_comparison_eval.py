@@ -3068,3 +3068,158 @@ def test_r2_wire_envelope_huge_prompt_tokens_classified_invalid(kind: str) -> No
     assert budget.in_flight_reserved_usd == 0.0
     assert accumulator.unpriced_failed_attempts_count == 1
     assert accumulator.reserved_unpriced_spend_usd == pytest.approx(0.0042)
+
+
+def test_body_read_failure_on_503_increments_unhandled_5xx_count() -> None:
+    cases = mod.load_eval_cases()
+    state = mod.AttemptWireState(
+        attempted_http_posts=1,
+        completed_http_posts=0,
+        http_status=503,
+        body_read_error_kind="timeout",
+        reserved_call_cost_usd=0.0042,
+        dispatched_posts=[mod._DispatchedPostRecord(reserved_cost_usd=0.0042)],
+    )
+    budget = _budget(committed=0.0, max_budget=1.0, enabled=True)
+    budget.in_flight_reserved_usd = 0.0042
+    accumulator = mod._EngineAccumulator()
+    cost = mod._account_attempt_spend(state, budget, accumulator)
+    record = mod._classify_and_build_attempt(
+        cases[0],
+        "direct",
+        repeat_index=0,
+        result=None,
+        exception=httpx.ReadTimeout("body timeout"),
+        state=state,
+        e2e_latency_ms=10.0,
+        cost_usd=cost,
+        accumulator=accumulator,
+    )
+    assert record.failure_kind == "body_read_timeout"
+    assert accumulator.unhandled_5xx_count == 1
+
+
+def test_output_directory_rejected_before_any_engine_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loaded_bundle = mod._load_bundle_for_path(_BUNDLE_PATH)
+    cases = mod.load_eval_cases()
+    clock = mod._VirtualClock()
+    loaded_profiles = mod.LoadedProfiles(
+        default_profile_id="deepseek-eval",
+        profiles=(mod._dry_run_profile(),),
+    )
+    calls = {"dspy": 0, "direct": 0}
+
+    def _forbidden_dspy(*_a: Any, **_k: Any) -> Any:
+        calls["dspy"] += 1
+        raise AssertionError("DSPy must not run")
+
+    async def _forbidden_direct(*_a: Any, **_k: Any) -> Any:
+        calls["direct"] += 1
+        raise AssertionError("Direct must not run")
+
+    monkeypatch.setattr(mod, "_run_dspy_attempt", _forbidden_dspy)
+    monkeypatch.setattr(mod, "_run_direct_attempt", _forbidden_direct)
+    out_dir = tmp_path / "existing-dir"
+    out_dir.mkdir()
+
+    with pytest.raises(mod.UnsupportedEvalAdapterError, match="directory"):
+        asyncio.run(
+            mod._run_evaluation(
+                mode="dry-run",
+                repeats=1,
+                max_budget_usd=None,
+                bundle_path=_BUNDLE_PATH,
+                output_path=out_dir,
+                clock=clock,
+                virtual_clock=clock,
+                settings=mod._dry_run_settings(),
+                loaded_profiles=loaded_profiles,
+                loaded_bundle=loaded_bundle,
+                dspy_model="deepseek-flash",
+                dspy_api_key="sk-" + "dryrun-local-mock",
+                dspy_api_base="https://api.deepseek.com",
+                cases=cases,
+            )
+        )
+    assert calls == {"dspy": 0, "direct": 0}
+
+    # Existing valid file stays untouched when write fails via os.replace.
+    existing_file = tmp_path / "report.json"
+    existing_file.write_text("KEEP_OLD_REPORT", encoding="utf-8")
+    monkeypatch.undo()
+
+    def _boom(_src: Path | str, _dst: Path | str) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(mod.os, "replace", _boom)
+    with pytest.raises(mod.UnsupportedEvalAdapterError, match="Unable to write eval report"):
+        asyncio.run(
+            mod._run_evaluation(
+                mode="dry-run",
+                repeats=1,
+                max_budget_usd=None,
+                bundle_path=_BUNDLE_PATH,
+                output_path=existing_file,
+                clock=clock,
+                virtual_clock=clock,
+                settings=mod._dry_run_settings(),
+                loaded_profiles=loaded_profiles,
+                loaded_bundle=loaded_bundle,
+                dspy_model="deepseek-flash",
+                dspy_api_key="sk-" + "dryrun-local-mock",
+                dspy_api_base="https://api.deepseek.com",
+                cases=cases,
+            )
+        )
+    assert existing_file.read_text(encoding="utf-8") == "KEEP_OLD_REPORT"
+    assert [p for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
+
+
+def test_runtime_leakage_guard_rejects_eval_input_hidden_only_in_demo_context() -> None:
+    cases = mod.load_eval_cases()
+    loaded_bundle = mod._load_bundle_for_path(_BUNDLE_PATH)
+    target_case = cases[0]
+    base_demo = loaded_bundle.bundle.demos[0]
+    from hemdov.domain.value_objects import PromptBundle, PromptDemo
+
+    leaking_demo = PromptDemo(
+        demo_id=base_demo.demo_id,
+        complexity=base_demo.complexity,
+        original_idea=(
+            "Organiza una guía extensa de arquitectura distribuida para equipos "
+            "de plataforma con métricas de latencia resiliencia y presupuestos de error"
+        ),
+        context=target_case.input,
+        improved_prompt=base_demo.improved_prompt,
+        role=base_demo.role,
+        directive=base_demo.directive,
+        framework=base_demo.framework,
+        guardrails=base_demo.guardrails,
+        reasoning=base_demo.reasoning,
+        confidence=base_demo.confidence,
+    )
+    demos = (leaking_demo, *loaded_bundle.bundle.demos[1:])
+    sha = PromptBundle.compute_content_sha256(
+        schema_version=loaded_bundle.bundle.schema_version,
+        bundle_id=loaded_bundle.bundle.bundle_id,
+        instruction_version=loaded_bundle.bundle.instruction_version,
+        source_dataset=loaded_bundle.bundle.source_dataset,
+        created_at=loaded_bundle.bundle.created_at,
+        demos=demos,
+    )
+    leaking_bundle = PromptBundle(
+        schema_version=loaded_bundle.bundle.schema_version,
+        bundle_id=loaded_bundle.bundle.bundle_id,
+        instruction_version=loaded_bundle.bundle.instruction_version,
+        source_dataset=loaded_bundle.bundle.source_dataset,
+        created_at=loaded_bundle.bundle.created_at,
+        demos=demos,
+        content_sha256=sha,
+    )
+    wrapped = mod.LoadedPromptBundle(
+        bundle=leaking_bundle, file_sha256=loaded_bundle.file_sha256
+    )
+    with pytest.raises(mod.EvalLeakageError):
+        mod._check_leakage(cases, wrapped)

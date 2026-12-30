@@ -669,3 +669,97 @@ def test_compiled_bundle_loads_with_expected_contract() -> None:
     assert {demo.framework for demo in bundle.demos} == {
         framework.value for framework in FrameworkType
     }
+
+
+def test_compiler_rejects_unencodable_surrogate_with_exit_2(tmp_path: Path) -> None:
+    seed = json.loads(
+        (_REPO_ROOT / "eval/datasets/bundle_seed_demos.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    seed["demos"][0]["improved_prompt"] = "\ud800"
+    source = tmp_path / "bad-surrogate.json"
+    source.write_text(json.dumps(seed, ensure_ascii=True), encoding="utf-8")
+    output = tmp_path / "out.json"
+    proc = _run_compiler("--source", source, "--output", output)
+    assert proc.returncode == 2
+    assert "unencodable UTF-8" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert not output.exists()
+
+
+def test_compiler_rejects_oversized_serialized_bundle_preserving_output(
+    tmp_path: Path,
+) -> None:
+    from hemdov.infrastructure.llm.prompt_bundle_loader import MAX_BUNDLE_BYTES
+
+    seed = json.loads(
+        (_REPO_ROOT / "eval/datasets/bundle_seed_demos.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    seed["demos"][0]["improved_prompt"] = "x" * MAX_BUNDLE_BYTES
+    source = tmp_path / "oversized.json"
+    source.write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
+    output = tmp_path / "bundle.json"
+    output.write_text("PREVIOUS_BUNDLE_SENTINEL", encoding="utf-8")
+    proc = _run_compiler("--source", source, "--output", output)
+    assert proc.returncode == 2
+    assert "maximum size" in proc.stderr
+    assert output.read_text(encoding="utf-8") == "PREVIOUS_BUNDLE_SENTINEL"
+
+
+def test_compiler_preserves_existing_bundle_on_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    import eval.src.prompt_bundle_compiler as compiler
+
+    output = tmp_path / "bundle.json"
+    output.write_text("EXISTING_BUNDLE_OK", encoding="utf-8")
+
+    def _boom(_src: Path | str, _dst: Path | str) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(compiler.os, "replace", _boom)
+    args = argparse.Namespace(
+        source=str(_REPO_ROOT / "eval/datasets/bundle_seed_demos.json"),
+        output=str(output),
+        bundle_id="prompt-bundle-v1",
+        max_per_tier=3,
+        min_per_tier=1,
+        extra_exclude_eval_datasets=[],
+        created_at=None,
+    )
+    with pytest.raises(compiler.BundleCompilationError, match="Unable to write output bundle"):
+        compiler._compile_bundle(args)
+    assert output.read_text(encoding="utf-8") == "EXISTING_BUNDLE_OK"
+    assert [p for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
+
+
+def test_compiler_rejects_eval_input_hidden_only_in_demo_context(
+    tmp_path: Path,
+) -> None:
+    seed = json.loads(
+        (_REPO_ROOT / "eval/datasets/bundle_seed_demos.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    eval_row = json.loads(
+        (_REPO_ROOT / "dashboard/testdata/cases.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()[0]
+    )
+    # Long unrelated original_idea dilutes combined idea+context Jaccard below 0.80.
+    seed["demos"][0]["original_idea"] = (
+        "Organiza una guía extensa de arquitectura distribuida para equipos "
+        "de plataforma con métricas de latencia resiliencia y presupuestos de error"
+    )
+    seed["demos"][0]["context"] = eval_row["input"]
+    source = tmp_path / "context-leak.json"
+    source.write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
+    output = tmp_path / "out.json"
+    proc = _run_compiler("--source", source, "--output", output)
+    assert proc.returncode == 2
+    assert "overlap" in proc.stderr.lower()
+    assert not output.exists()

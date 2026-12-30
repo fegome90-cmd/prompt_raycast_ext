@@ -53,7 +53,13 @@ _REQUIRED_DEMO_KEYS = _DEMO_KEYS - {"reasoning", "confidence"}
 
 
 def _require_trimmed_non_empty(value: Any) -> bool:
-    return isinstance(value, str) and bool(value) and value == value.strip()
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value == value.strip()
+        and "\n" not in value
+        and "\r" not in value
+    )
 
 
 @dataclass(frozen=True, slots=True)

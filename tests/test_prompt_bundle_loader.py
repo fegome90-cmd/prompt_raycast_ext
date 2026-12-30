@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -365,3 +366,20 @@ def test_valid_load_without_sha_pin_allowed(tmp_path):
 
     assert loaded is not None
     assert loaded.file_sha256 == sha
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="mkfifo unavailable")
+def test_fifo_path_rejected_without_blocking(tmp_path):
+    fifo_path = tmp_path / "bundle.fifo"
+    os.mkfifo(fifo_path)
+
+    with pytest.raises(PromptBundleError, match="must be a regular file"):
+        load_prompt_bundle(_settings(path=str(fifo_path)))
+
+
+def test_huge_json_integer_normalized_to_prompt_bundle_error(tmp_path):
+    path = tmp_path / "huge-int.json"
+    path.write_text('{"x":' + ("9" * 5000) + "}", encoding="utf-8")
+
+    with pytest.raises(PromptBundleError, match="not valid JSON"):
+        load_prompt_bundle(_settings(path=str(path)))

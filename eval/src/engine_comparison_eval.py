@@ -124,6 +124,7 @@ try:
     import math
     import re
     import statistics
+    import tempfile
     import time
     import unicodedata
     from collections.abc import Callable, Sequence
@@ -1074,12 +1075,16 @@ def _validate_live_default_profile(loaded: LoadedProfiles) -> ProviderProfileCon
 def _check_leakage(cases: Sequence[EvalCase], loaded_bundle: LoadedPromptBundle) -> None:
     variants: list[tuple[str, frozenset[str]]] = []
     for case in cases:
-        for text in (case.input, f"{case.input} {case.context}"):
+        for text in (case.input, case.context, f"{case.input} {case.context}"):
             norm = _normalize_text(text)
             if norm:
                 variants.append((norm, frozenset(norm.split())))
     for demo in loaded_bundle.bundle.demos:
-        for text in (demo.original_idea, f"{demo.original_idea} {demo.context}"):
+        for text in (
+            demo.original_idea,
+            demo.context,
+            f"{demo.original_idea} {demo.context}",
+        ):
             norm = _normalize_text(text)
             if not norm:
                 continue
@@ -1574,6 +1579,8 @@ def _classify_and_build_attempt(
 
     # Ladder Step 5: streaming body-read failure after headers.
     if state.body_read_error_kind is not None:
+        if state.http_status is not None and 500 <= state.http_status <= 599:
+            accumulator.unhandled_5xx_count += 1
         mapping = {
             "timeout": "body_read_timeout",
             "size_limit": "body_size_limit",
@@ -2289,6 +2296,15 @@ async def _run_evaluation(
 
     dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)
 
+    if output_path.exists() and output_path.is_dir():
+        raise UnsupportedEvalAdapterError(
+            "Eval report output path is a directory"
+        )
+    if output_path.parent.exists() and not output_path.parent.is_dir():
+        raise UnsupportedEvalAdapterError(
+            "Eval report output parent is not a directory"
+        )
+
     profile = (
         _validate_live_default_profile(loaded_profiles)
         if mode == "live"
@@ -2420,10 +2436,28 @@ async def _run_evaluation(
     serialized = (
         json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     )
+    tmp_path: Path | None = None
     try:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(serialized, encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=output_path.parent,
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(serialized)
+            tmp_file.flush()
+        os.replace(tmp_path, output_path)
+        tmp_path = None
     except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise UnsupportedEvalAdapterError("Unable to write eval report") from None
     return report
 

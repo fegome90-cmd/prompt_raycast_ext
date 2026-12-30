@@ -20,6 +20,7 @@ import hashlib
 import json
 import re
 import sys
+import tempfile
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -38,6 +39,7 @@ from hemdov.domain.value_objects import (
     PromptBundle,
     PromptDemo,
 )
+from hemdov.infrastructure.llm.prompt_bundle_loader import MAX_BUNDLE_BYTES
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -158,7 +160,7 @@ def _collect_eval_variants(
         for row in _load_eval_dataset(Path(path)):
             raw_input = row["input"]
             raw_context = row["context"]
-            for text in (raw_input, f"{raw_input} {raw_context}"):
+            for text in (raw_input, raw_context, f"{raw_input} {raw_context}"):
                 norm = _normalize_text(text)
                 if not norm:
                     continue
@@ -173,10 +175,11 @@ def _check_leakage(
     context: Any,
     eval_variants: list[_EvalVariant],
 ) -> None:
-    if not isinstance(idea, str) or not idea.strip():
-        return
+    safe_idea = idea if isinstance(idea, str) else ""
     safe_context = context if isinstance(context, str) else ""
-    for text in (idea, f"{idea} {safe_context}"):
+    if not safe_idea.strip() and not safe_context.strip():
+        return
+    for text in (safe_idea, safe_context, f"{safe_idea} {safe_context}"):
         norm = _normalize_text(text)
         if not norm:
             continue
@@ -606,6 +609,10 @@ def _compile_bundle(args: argparse.Namespace) -> tuple[PromptBundle, str]:
         )
     except PromptBundleError as exc:
         raise BundleCompilationError(str(exc)) from None
+    except UnicodeEncodeError:
+        raise BundleCompilationError(
+            "Prompt bundle contains unencodable UTF-8 characters"
+        ) from None
 
     output_path = Path(args.output)
     serialized = json.dumps(
@@ -615,12 +622,40 @@ def _compile_bundle(args: argparse.Namespace) -> tuple[PromptBundle, str]:
         ensure_ascii=False,
     ) + "\n"
     try:
+        serialized_bytes = serialized.encode("utf-8")
+    except UnicodeEncodeError:
+        raise BundleCompilationError(
+            "Prompt bundle contains unencodable UTF-8 characters"
+        ) from None
+    if len(serialized_bytes) > MAX_BUNDLE_BYTES:
+        raise BundleCompilationError(
+            "Serialized prompt bundle exceeds maximum size"
+        )
+
+    tmp_path: Path | None = None
+    try:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(serialized, encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=output_path.parent,
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(serialized_bytes)
+            tmp_file.flush()
+        os.replace(tmp_path, output_path)
+        tmp_path = None
     except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise BundleCompilationError("Unable to write output bundle") from None
 
-    file_sha256 = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    file_sha256 = hashlib.sha256(serialized_bytes).hexdigest()
     return bundle, file_sha256
 
 

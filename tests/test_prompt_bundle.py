@@ -399,11 +399,23 @@ def test_mutating_demo_via_direct_constructor_invalidates_hash():
 @pytest.mark.parametrize(
     "field", ["instruction_version", "source_dataset", "created_at"]
 )
-@pytest.mark.parametrize("bad_value", ["", "  ", " padded", "trailing ", "a\nb", None, 123])
+@pytest.mark.parametrize(
+    "bad_value", ["", "  ", " padded", "trailing ", "a\nb", "a\rb", None, 123]
+)
 def test_bundle_rejects_untrimmed_or_empty_header_strings(field, bad_value):
     data = _bundle_dict()
     data[field] = bad_value
-    with pytest.raises(PromptBundleError):
+    if isinstance(bad_value, str):
+        demos = tuple(PromptDemo.from_dict(item) for item in data["demos"])
+        data["content_sha256"] = PromptBundle.compute_content_sha256(
+            schema_version=data["schema_version"],
+            bundle_id=data["bundle_id"],
+            instruction_version=data["instruction_version"],
+            source_dataset=data["source_dataset"],
+            created_at=data["created_at"],
+            demos=demos,
+        )
+    with pytest.raises(PromptBundleError, match=f"{field} is invalid"):
         PromptBundle.from_dict(data)
 
 
