@@ -89,7 +89,7 @@ Remaining `dspy` `orjson` call sites and why they are not on the `/api/v1/improv
 
 - No production code imports `PIL`/`pillow` or calls `ImageMath`; there are no image upload endpoints or image processing paths.
 - `pillow 13.0.0` is present only because `dspy 3.0.4` declares it (`uv.lock:445`, `uv.lock:1635`).
-- Disposition: suppressed as unreachable under current runtime; tracked alongside `dspy` removal / upgrade below.
+- Disposition: suppressed as unreachable under current runtime; permanently remove this exposure when Phase 4 removes `dspy` from production dependencies, or earlier if PyPI releases a patched `pillow > 13.0.0` and the lockfile is upgraded.
 
 ### `#281` — `orjson.dumps` compact serializer out-of-bounds write (critical)
 
@@ -98,7 +98,7 @@ Remaining `dspy` `orjson` call sites and why they are not on the `/api/v1/improv
   2. `api/main.py:144` calls `dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)` unconditionally before settings configuration, so even a future DSPy-internal cache call returns before `Cache.cache_key` / `orjson.dumps`.
   3. Regression tests cover the lifespan call ordering and the absence of `orjson.dumps` during mocked legacy adapter calls.
 - Residual risk: `dspy 3.0.4` remains a production dependency in `uv.lock` and contains `orjson` imports (module saving/loading, refine, streaming, etc.). This alert **must NOT be permanently dismissed** while `dspy 3.0.4` stays in `uv.lock`.
-- Required follow-up: permanently remove this risk when Phase 4 removes `dspy` from production dependencies, or earlier if PyPI releases patched `orjson > 3.13.0` or `pillow > 13.0.0` and the lockfile is upgraded.
+- Required follow-up: permanently remove this risk when Phase 4 removes `dspy` from production dependencies, or earlier if PyPI releases a patched `orjson > 3.13.0` and the lockfile is upgraded.
 - Dismissal record: do not mark `#281` as `won't fix` / permanently resolved based on reachability alone; keep it open/tracked until the dependency is removed or upgraded to a patched release.
 
 ## Verification Commands (PR 1)
