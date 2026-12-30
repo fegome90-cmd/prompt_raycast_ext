@@ -43,7 +43,7 @@ from api.prompt_improver_api import (
     router as prompt_improver_router,
 )
 from api.rate_limiter import limiter
-from hemdov.application import ImprovePromptUseCase
+from hemdov.application import INSTRUCTION_VERSION, ImprovePromptUseCase
 from hemdov.infrastructure.adapters.deepseek_adapter import (
     DeepSeekNoFallbackChatAdapter,
     DeepSeekRouteConfigError,
@@ -61,6 +61,7 @@ from hemdov.infrastructure.llm import (
     ProviderRegistry,
     load_profiles,
 )
+from hemdov.infrastructure.llm.prompt_bundle_loader import load_prompt_bundle
 from hemdov.infrastructure.persistence.metrics_repository import SQLiteMetricsRepository
 from hemdov.interfaces import container
 
@@ -109,6 +110,9 @@ async def lifespan(app: FastAPI):
     if engine == "direct":
         lm = None
         loaded_profiles = load_profiles(settings)
+        loaded_bundle = load_prompt_bundle(
+            settings, expected_instruction_version=INSTRUCTION_VERSION
+        )
         registry = ProviderRegistry(
             loaded_profiles,
             transport_factory=getattr(app.state, "direct_transport_factory", None),
@@ -131,17 +135,30 @@ async def lifespan(app: FastAPI):
             inference_timeout_seconds=115.0,
             persistence_timeout_seconds=settings.PERSISTENCE_TIMEOUT_SECONDS,
             sqlite_enabled=settings.SQLITE_ENABLED,
+            prompt_bundle=(loaded_bundle.bundle if loaded_bundle else None),
+            max_bundle_demos=settings.PROMPT_BUNDLE_MAX_DEMOS,
         )
         app.state.execution_engine = "direct"
         app.state.provider_registry = registry
         app.state.inference_circuit_breaker = inference_breaker
         app.state.persistence_circuit_breaker = persistence_breaker
         app.state.improve_prompt_use_case = use_case
+        app.state.prompt_bundle = loaded_bundle.bundle if loaded_bundle else None
         app.state.legacy_available = registry.is_default_available()
+        if loaded_bundle is not None:
+            logger.info(
+                "PromptBundle loaded: bundle_id=%s demos=%d content_sha256=%s "
+                "file_sha256=%s",
+                loaded_bundle.bundle.bundle_id,
+                len(loaded_bundle.bundle.demos),
+                loaded_bundle.bundle.content_sha256,
+                loaded_bundle.file_sha256,
+            )
     else:
         # Unconditionally disable DSPy caches before configuring settings so
         # any cache lookup returns early without touching orjson serialization.
         dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)
+        app.state.prompt_bundle = None
 
         # Initialize DSPy with appropriate LM
         provider = settings.LLM_PROVIDER.lower()
@@ -271,6 +288,7 @@ app.state.inference_circuit_breaker = None
 app.state.persistence_circuit_breaker = None
 app.state.improve_prompt_use_case = None
 app.state.direct_transport_factory = None
+app.state.prompt_bundle = None
 
 # Rate limiting setup
 app.state.limiter = limiter

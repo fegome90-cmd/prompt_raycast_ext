@@ -2,12 +2,9 @@
 DSPy Prompt Improver Evaluation Scripts.
 """
 
-from eval.src.dspy_prompt_improver import PromptImprover, PromptImproverZeroShot
-from eval.src.dspy_prompt_optimizer import (
-    compile_prompt_improver,
-    prompt_improver_metric,
-)
-from eval.src.prompt_improvement_dataset import load_prompt_improvement_examples
+from __future__ import annotations
+
+import importlib
 
 __all__ = [
     "PromptImprover",
@@ -17,4 +14,24 @@ __all__ = [
     "load_prompt_improvement_examples",
 ]
 
-# Few-shot module is imported lazily in API to avoid long compilation times
+_LAZY_MODULES = {
+    "PromptImprover": "eval.src.dspy_prompt_improver",
+    "PromptImproverZeroShot": "eval.src.dspy_prompt_improver",
+    "compile_prompt_improver": "eval.src.dspy_prompt_optimizer",
+    "prompt_improver_metric": "eval.src.dspy_prompt_optimizer",
+    "load_prompt_improvement_examples": "eval.src.prompt_improvement_dataset",
+}
+
+
+def __getattr__(name: str):
+    module_name = _LAZY_MODULES.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

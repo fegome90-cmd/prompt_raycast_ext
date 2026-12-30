@@ -1,6 +1,6 @@
 .PHONY: help setup env backend dev stop restart health logs status
 .PHONY: dataset normalize merge regen-all
-.PHONY: test test-fewshot test-backend eval eval-full
+.PHONY: test test-fewshot test-backend eval eval-full eval-phase3-dry eval-phase3-live
 .PHONY: ray-dev ray-status ray-check ray-logs
 .PHONY: viewer history-api history-stats history-search
 .PHONY: install-hooks security-check
@@ -54,6 +54,8 @@ help: ## Show this help message
 	@echo "  make test-backend   - Test backend integration"
 	@echo "  make eval           - Run quality gates evaluation (5 cases)"
 	@echo "  make eval-full      - Run full evaluation (30 cases)"
+	@echo "  make eval-phase3-dry  - Run Phase 3 40-case offline dry-run eval gate"
+	@echo "  make eval-phase3-live - Run Phase 3 40-case live eval (CONFIRM_LIVE_SPEND=1)"
 	@echo ""
 	@echo "Utils:"
 	@echo "  make clean          - Clean generated files"
@@ -170,6 +172,27 @@ eval: ## Run quality gates comparison (5 cases)
 eval-full: ## Run full quality gates evaluation (30 cases)
 	@printf "\033[34m→ Running full quality gates evaluation (30 cases)...\033[0m\n"
 	@$(PYTHON) scripts/eval/compare_quality_gates.py --subset 30
+
+eval-phase3-dry: ## Run Phase 3 40-case offline dry-run eval gate
+	@TMPDIR_EVAL="$$(mktemp -d)" && trap 'rm -rf "$$TMPDIR_EVAL"' EXIT && \
+		HEMDOV_DISABLE_DOTENV=1 LITELLM_LOCAL_MODEL_COST_MAP=True LITELLM_MODE=PRODUCTION PYTHON_DOTENV_DISABLED=1 \
+		$(PYTHON) -m eval.src.engine_comparison_eval \
+		--mode dry-run \
+		--bundle models/prompt_bundle_v1.json \
+		--output "$$TMPDIR_EVAL/phase3-eval-dry-run.json"
+
+eval-phase3-live: ## Run Phase 3 40-case live DeepSeek eval (requires CONFIRM_LIVE_SPEND=1)
+	@if [ "$$CONFIRM_LIVE_SPEND" != "1" ]; then \
+		echo "Refusing live paid eval: run with CONFIRM_LIVE_SPEND=1 make eval-phase3-live"; \
+		exit 2; \
+	fi
+	@LITELLM_LOCAL_MODEL_COST_MAP=True LITELLM_MODE=PRODUCTION \
+		$(PYTHON) -m eval.src.engine_comparison_eval \
+		--mode live --confirm-live-spend \
+		--repeats 1 \
+		--max-budget-usd 0.30 \
+		--bundle models/prompt_bundle_v1.json \
+		--output eval/phase3-engine-comparison-40cases.json
 
 # =============================================================================
 # Raycast Frontend

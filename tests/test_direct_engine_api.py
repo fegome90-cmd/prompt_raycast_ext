@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -16,10 +18,19 @@ import api.prompt_improver_api as prompt_api_module
 from api.circuit_breaker import CircuitBreaker
 from api.main import app
 from api.rate_limiter import limiter
-from hemdov.application import ImprovePromptUseCase
-from hemdov.domain.errors import PersistenceOperationError, ProfileConfigError
+from hemdov.application import INSTRUCTION_VERSION, ImprovePromptUseCase
+from hemdov.domain.errors import (
+    PersistenceOperationError,
+    ProfileConfigError,
+    PromptBundleError,
+)
 from hemdov.domain.ports.circuit_breaker_port import CircuitState
 from hemdov.domain.repositories.prompt_repository import PromptRepository
+from hemdov.domain.value_objects import (
+    PROMPT_BUNDLE_SCHEMA_VERSION,
+    PromptBundle,
+    PromptDemo,
+)
 from hemdov.infrastructure.config import Settings
 from hemdov.infrastructure.llm import (
     KeyedCircuitBreaker,
@@ -41,6 +52,9 @@ _SETTINGS_ATTRS_TO_RESTORE = (
     "LLM_MODEL",
     "LLM_PROFILES_PATH",
     "LLM_DEFAULT_PROFILE",
+    "PROMPT_BUNDLE_PATH",
+    "PROMPT_BUNDLE_SHA256",
+    "PROMPT_BUNDLE_MAX_DEMOS",
     "PERSISTENCE_TIMEOUT_SECONDS",
     "INFERENCE_BREAKER_MAX_FAILURES",
     "INFERENCE_BREAKER_COOLDOWN_SECONDS",
@@ -55,7 +69,10 @@ _APP_STATE_ATTRS_TO_RESTORE = (
     "persistence_circuit_breaker",
     "improve_prompt_use_case",
     "direct_transport_factory",
+    "prompt_bundle",
 )
+
+_BUNDLE_CONTENT_SENTINEL = "BUNDLE_CONTENT_SENTINEL_VALUE"
 
 
 @pytest.fixture
@@ -130,6 +147,64 @@ def _write_profiles_file(tmp_path, profiles: list[dict], default_profile: str) -
         encoding="utf-8",
     )
     return str(path)
+
+
+def _make_bundle(
+    *,
+    bundle_id: str = "bundle.v1",
+    instruction_version: str = INSTRUCTION_VERSION,
+) -> PromptBundle:
+    demo = PromptDemo.from_dict(
+        {
+            "demo_id": "demo-1",
+            "complexity": "simple",
+            "original_idea": "demo original idea",
+            "context": "",
+            "improved_prompt": (
+                f"Act as an architect. {_BUNDLE_CONTENT_SENTINEL}"
+            ),
+            "role": "Architect",
+            "directive": "Design a cache",
+            "framework": "decomposition",
+            "guardrails": ["Be concise", "Stay factual", "Ask for context"],
+            "reasoning": "demo reasoning",
+            "confidence": 0.8,
+        }
+    )
+    demos = (demo,)
+    content_sha256 = PromptBundle.compute_content_sha256(
+        schema_version=PROMPT_BUNDLE_SCHEMA_VERSION,
+        bundle_id=bundle_id,
+        instruction_version=instruction_version,
+        source_dataset="eval/datasets/bundle_seed_demos.json",
+        created_at="2026-12-30T00:00:00Z",
+        demos=demos,
+    )
+    return PromptBundle(
+        schema_version=PROMPT_BUNDLE_SCHEMA_VERSION,
+        bundle_id=bundle_id,
+        instruction_version=instruction_version,
+        source_dataset="eval/datasets/bundle_seed_demos.json",
+        created_at="2026-12-30T00:00:00Z",
+        demos=demos,
+        content_sha256=content_sha256,
+    )
+
+
+def _write_bundle_file(
+    tmp_path,
+    *,
+    bundle: PromptBundle | None = None,
+    name: str = "bundle.json",
+) -> tuple[str, str, PromptBundle]:
+    bundle = bundle or _make_bundle()
+    path = tmp_path / name
+    path.write_text(
+        json.dumps(bundle.to_dict(), ensure_ascii=False, sort_keys=True),
+        encoding="utf-8",
+    )
+    file_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    return str(path), file_sha256, bundle
 
 
 def _unavailable_openai_profile(profile_id: str, model: str) -> dict:
@@ -369,6 +444,148 @@ class TestDirectLifespan:
         mock_shutdown.assert_awaited_once()
         assert cleanup_ran["value"] is True
 
+    async def test_lifespan_direct_loads_prompt_bundle_and_logs_without_contents(
+        self, direct_api_env, tmp_path, caplog
+    ):
+        _configure_direct_ollama_settings()
+        bundle_path, bundle_sha, bundle = _write_bundle_file(tmp_path)
+        main_module.settings.PROMPT_BUNDLE_PATH = bundle_path
+        main_module.settings.PROMPT_BUNDLE_SHA256 = bundle_sha
+        main_module.settings.PROMPT_BUNDLE_MAX_DEMOS = 1
+        seen_requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_requests.append(request)
+            return _ollama_response()
+
+        app.state.direct_transport_factory = lambda profile: httpx.MockTransport(
+            handler
+        )
+
+        with caplog.at_level(logging.INFO):
+            async with main_module.lifespan(app):
+                assert app.state.prompt_bundle == bundle
+                assert isinstance(app.state.prompt_bundle, PromptBundle)
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                ) as client:
+                    response = await client.post(
+                        "/api/v1/improve-prompt",
+                        json={"idea": "Test prompt idea", "mode": "legacy"},
+                    )
+                    health_response = await client.get("/health")
+                    capabilities_response = await client.get("/api/v1/capabilities")
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["strategy_meta"]["bundle_id"] == "bundle.v1"
+        assert payload["degradation_flags"] == {
+            "metrics_failed": False,
+            "knn_disabled": True,
+            "complex_strategy_disabled": True,
+            "persistence_failed": False,
+        }
+        assert len(seen_requests) == 1
+        request_body = seen_requests[0].content.decode("utf-8")
+        assert "Reference Examples" in request_body
+        assert _BUNDLE_CONTENT_SENTINEL in request_body
+
+        assert health_response.status_code == 200
+        assert health_response.json() == {
+            "status": "healthy",
+            "provider": "ollama",
+            "model": "synthetic-local-model",
+            "dspy_configured": True,
+            "legacy_available": True,
+            "nlac_available": True,
+            "provider_auth_status": "not_verified",
+        }
+        assert capabilities_response.status_code == 200
+        assert capabilities_response.json() == {
+            "engine": "direct",
+            "default_profile": "default",
+            "default_profile_available": True,
+            "any_profile_available": True,
+            "modes": {
+                "legacy": {"available": True},
+                "nlac": {"available": True},
+            },
+            "profiles": [
+                {
+                    "id": "default",
+                    "provider": "ollama",
+                    "model": "synthetic-local-model",
+                    "protocol": "ollama",
+                    "available": True,
+                    "is_default": True,
+                    "circuit_state": "closed",
+                }
+            ],
+            "provider_auth_status": "not_verified",
+        }
+
+        assert "PromptBundle loaded:" in caplog.text
+        assert f"bundle_id={bundle.bundle_id}" in caplog.text
+        assert "demos=1" in caplog.text
+        assert f"content_sha256={bundle.content_sha256}" in caplog.text
+        assert f"file_sha256={bundle_sha}" in caplog.text
+        assert _BUNDLE_CONTENT_SENTINEL not in caplog.text
+
+    @pytest.mark.parametrize(
+        "mode", ["missing", "tampered", "wrong_version"]
+    )
+    async def test_lifespan_direct_fails_closed_on_invalid_bundle(
+        self, direct_api_env, tmp_path, mode
+    ):
+        _configure_direct_ollama_settings()
+        if mode == "missing":
+            main_module.settings.PROMPT_BUNDLE_PATH = str(
+                tmp_path / "missing-bundle.json"
+            )
+            main_module.settings.PROMPT_BUNDLE_SHA256 = None
+        elif mode == "tampered":
+            bundle_path, _, _ = _write_bundle_file(tmp_path)
+            main_module.settings.PROMPT_BUNDLE_PATH = bundle_path
+            main_module.settings.PROMPT_BUNDLE_SHA256 = "0" * 64
+        else:
+            wrong_bundle = _make_bundle(instruction_version="other-version")
+            bundle_path, bundle_sha, _ = _write_bundle_file(
+                tmp_path, bundle=wrong_bundle, name="wrong-version.json"
+            )
+            main_module.settings.PROMPT_BUNDLE_PATH = bundle_path
+            main_module.settings.PROMPT_BUNDLE_SHA256 = bundle_sha
+
+        with pytest.raises(PromptBundleError):
+            async with main_module.lifespan(app):
+                pass
+
+    async def test_lifespan_dspy_sets_prompt_bundle_none_and_disables_cache(
+        self, direct_api_env
+    ):
+        main_module.settings.EXECUTION_ENGINE = "dspy"
+        main_module.settings.LLM_PROVIDER = "ollama"
+        main_module.settings.LLM_MODEL = "synthetic-local-model"
+        app.state.prompt_bundle = "stale-bundle"
+
+        with (
+            patch.object(main_module.dspy, "configure_cache") as mock_configure_cache,
+            patch.object(type(main_module.dspy.settings), "configure"),
+            patch("api.main.create_ollama_adapter", return_value=object()),
+            patch(
+                "api.main.SQLiteMetricsRepository.initialize",
+                new_callable=AsyncMock,
+            ),
+            patch("api.main.container.register"),
+            patch("api.main.container.shutdown", new_callable=AsyncMock),
+        ):
+            async with main_module.lifespan(app):
+                assert app.state.prompt_bundle is None
+
+        mock_configure_cache.assert_called_once_with(
+            enable_disk_cache=False, enable_memory_cache=False
+        )
+
 
 class TestLauncherEngineStartup:
     def test_validate_engine_startup_direct_rejects_invalid_profiles_path(
@@ -401,6 +618,62 @@ class TestLauncherEngineStartup:
         cfg = Settings(
             EXECUTION_ENGINE="direct",
             LLM_PROFILES_PATH=path,
+            _env_file=None,
+        )
+        assert launcher.validate_engine_startup(cfg) is None
+
+    def test_validate_engine_startup_direct_rejects_missing_bundle(
+        self, tmp_path
+    ):
+        cfg = Settings(
+            EXECUTION_ENGINE="direct",
+            PROMPT_BUNDLE_PATH=str(tmp_path / "missing-bundle.json"),
+            _env_file=None,
+        )
+        with pytest.raises(PromptBundleError):
+            launcher.validate_engine_startup(cfg)
+
+    def test_validate_engine_startup_direct_rejects_tampered_bundle(
+        self, tmp_path
+    ):
+        bundle_path, _, _ = _write_bundle_file(tmp_path)
+        cfg = Settings(
+            EXECUTION_ENGINE="direct",
+            PROMPT_BUNDLE_PATH=bundle_path,
+            PROMPT_BUNDLE_SHA256="0" * 64,
+            _env_file=None,
+        )
+        with pytest.raises(
+            PromptBundleError, match="PROMPT_BUNDLE_SHA256 mismatch"
+        ):
+            launcher.validate_engine_startup(cfg)
+
+    def test_validate_engine_startup_direct_rejects_wrong_version_bundle(
+        self, tmp_path
+    ):
+        wrong_bundle = _make_bundle(instruction_version="other-version")
+        bundle_path, bundle_sha, _ = _write_bundle_file(
+            tmp_path, bundle=wrong_bundle, name="wrong-version.json"
+        )
+        cfg = Settings(
+            EXECUTION_ENGINE="direct",
+            PROMPT_BUNDLE_PATH=bundle_path,
+            PROMPT_BUNDLE_SHA256=bundle_sha,
+            _env_file=None,
+        )
+        with pytest.raises(
+            PromptBundleError, match="PromptBundle instruction_version mismatch"
+        ):
+            launcher.validate_engine_startup(cfg)
+
+    def test_validate_engine_startup_direct_accepts_valid_bundle(
+        self, tmp_path
+    ):
+        bundle_path, bundle_sha, _ = _write_bundle_file(tmp_path)
+        cfg = Settings(
+            EXECUTION_ENGINE="direct",
+            PROMPT_BUNDLE_PATH=bundle_path,
+            PROMPT_BUNDLE_SHA256=bundle_sha,
             _env_file=None,
         )
         assert launcher.validate_engine_startup(cfg) is None

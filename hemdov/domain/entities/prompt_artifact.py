@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -18,6 +19,16 @@ _CANONICAL_FRAMEWORKS = frozenset(
         "role-playing",
         "general",
     }
+)
+
+_ARTIFACT_KEYS = (
+    "improved_prompt",
+    "role",
+    "directive",
+    "framework",
+    "guardrails",
+    "reasoning",
+    "confidence",
 )
 
 
@@ -65,24 +76,27 @@ class PromptArtifact:
                 self.confidence, (int, float)
             ):
                 raise ValueError("confidence must be a number or None")
-            confidence = float(self.confidence)
+            if isinstance(self.confidence, int) and not (
+                0 <= self.confidence <= 1
+            ):
+                raise ValueError("confidence must be between 0.0 and 1.0")
+            try:
+                confidence = float(self.confidence)
+            except OverflowError:
+                raise ValueError(
+                    "confidence must be between 0.0 and 1.0"
+                ) from None
             if not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
                 raise ValueError("confidence must be between 0.0 and 1.0")
             object.__setattr__(self, "confidence", confidence)
 
     @classmethod
-    def from_json_text(cls, raw_text: str) -> PromptArtifactParseResult:
-        """Parse and strictly validate a single JSON object response."""
-        if not isinstance(raw_text, str):
+    def from_mapping(cls, data: Mapping[str, Any]) -> PromptArtifactParseResult:
+        """Parse and strictly validate a mapping payload."""
+        if not isinstance(data, Mapping):
             raise LLMIncompleteResponseError()
 
-        try:
-            parsed: Any = json.loads(raw_text.strip())
-        except (json.JSONDecodeError, ValueError, RecursionError):
-            raise LLMIncompleteResponseError() from None
-
-        if not isinstance(parsed, dict):
-            raise LLMIncompleteResponseError()
+        parsed: dict[str, Any] = {k: data[k] for k in _ARTIFACT_KEYS if k in data}
 
         improved_prompt = _extract_non_empty_string(parsed, "improved_prompt")
         role = _extract_non_empty_string(parsed, "role")
@@ -113,6 +127,22 @@ class PromptArtifact:
             framework_fallback_used=framework_fallback_used,
         )
 
+    @classmethod
+    def from_json_text(cls, raw_text: str) -> PromptArtifactParseResult:
+        """Parse and strictly validate a single JSON object response."""
+        if not isinstance(raw_text, str):
+            raise LLMIncompleteResponseError()
+
+        try:
+            parsed: Any = json.loads(raw_text.strip())
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            raise LLMIncompleteResponseError() from None
+
+        if not isinstance(parsed, dict):
+            raise LLMIncompleteResponseError()
+
+        return cls.from_mapping(parsed)
+
     def with_improved_prompt(self, text: str) -> PromptArtifact:
         """Return a copy with a stripped, non-blank ``improved_prompt``."""
         if not isinstance(text, str):
@@ -130,6 +160,20 @@ class PromptArtifactParseResult:
     artifact: PromptArtifact
     framework_raw: str
     framework_fallback_used: bool
+
+
+def dspy_prediction_to_artifact(prediction: Any) -> PromptArtifactParseResult:
+    """Normalize a DSPy prediction-like object or mapping into an artifact."""
+    if prediction is None:
+        raise LLMIncompleteResponseError()
+    if isinstance(prediction, Mapping):
+        return PromptArtifact.from_mapping(prediction)
+
+    plain: dict[str, Any] = {}
+    for key in _ARTIFACT_KEYS:
+        if hasattr(prediction, key):
+            plain[key] = getattr(prediction, key)
+    return PromptArtifact.from_mapping(plain)
 
 
 def _extract_non_empty_string(payload: dict[str, Any], key: str) -> str:
@@ -187,6 +231,8 @@ def _extract_confidence(payload: dict[str, Any]) -> float | None:
         except ValueError:
             raise LLMIncompleteResponseError() from None
     elif isinstance(value, (int, float)):
+        if isinstance(value, int) and not (0 <= value <= 1):
+            raise LLMIncompleteResponseError()
         try:
             confidence = float(value)
         except OverflowError:

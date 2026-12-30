@@ -32,6 +32,7 @@ from hemdov.domain.errors.profile_exceptions import (
     ProfileUnavailableError,
     UnknownProfileError,
 )
+from hemdov.domain.errors.prompt_bundle_exceptions import PromptBundleError
 
 
 class ErrorCategory(Enum):
@@ -142,4 +143,5 @@ __all__ = [
     "UnknownProfileError",
     "ProfileUnavailableError",
     "InferenceCircuitOpenError",
+    "PromptBundleError",
 ]

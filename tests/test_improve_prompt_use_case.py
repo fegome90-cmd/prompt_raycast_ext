@@ -16,6 +16,7 @@ from hemdov.application.improve_prompt_use_case import (
     ImprovePromptUseCase,
 )
 from hemdov.application.prompt_instructions import (
+    DEFAULT_MAX_BUNDLE_DEMOS,
     INSTRUCTION_VERSION,
     SYSTEM_PROMPT_MODERATE,
     SYSTEM_PROMPT_SIMPLE,
@@ -32,6 +33,7 @@ from hemdov.domain.errors import (
     LLMUpstreamUnavailableError,
     PersistenceOperationError,
     ProfileUnavailableError,
+    PromptBundleError,
     UnknownProfileError,
 )
 from hemdov.domain.ports.circuit_breaker_port import CircuitAdmission, CircuitState
@@ -41,6 +43,11 @@ from hemdov.domain.ports.structured_llm_port import (
 )
 from hemdov.domain.services.complexity_analyzer import ComplexityLevel
 from hemdov.domain.services.prompt_response_helpers import generate_stable_prompt_id
+from hemdov.domain.value_objects import (
+    PROMPT_BUNDLE_SCHEMA_VERSION,
+    PromptBundle,
+    PromptDemo,
+)
 from hemdov.domain.value_objects.model_spec import ModelSpec, ProviderProtocol
 from hemdov.infrastructure.config import Settings
 from hemdov.infrastructure.persistence import sqlite_prompt_repository as sqlite_repo_module
@@ -308,6 +315,64 @@ class FakeClock:
         return self.now
 
 
+def _demo_dict(
+    demo_id: str,
+    complexity: str,
+    *,
+    original_idea: str | None = None,
+    context: str = "",
+    **overrides,
+):
+    data = {
+        "demo_id": demo_id,
+        "complexity": complexity,
+        "original_idea": original_idea or f"{complexity} idea {demo_id}",
+        "context": context,
+        "improved_prompt": f"Improved prompt for {demo_id}.",
+        "role": "Demo role",
+        "directive": "Demo directive",
+        "framework": "chain-of-thought",
+        "guardrails": ["Be concise", "Stay factual", "Ask for context"],
+        "reasoning": f"Reasoning for {demo_id}",
+        "confidence": 0.75,
+    }
+    data.update(overrides)
+    return data
+
+
+def _make_bundle(
+    *,
+    bundle_id: str = "bundle.v1",
+    instruction_version: str = INSTRUCTION_VERSION,
+    demos: list[dict] | None = None,
+) -> PromptBundle:
+    if demos is None:
+        demos = [
+            _demo_dict("simple-1", "simple"),
+            _demo_dict("simple-2", "simple"),
+            _demo_dict("moderate-1", "moderate", context="  ctx one  "),
+            _demo_dict("moderate-2", "moderate"),
+        ]
+    demo_objects = tuple(PromptDemo.from_dict(item) for item in demos)
+    content_sha256 = PromptBundle.compute_content_sha256(
+        schema_version=PROMPT_BUNDLE_SCHEMA_VERSION,
+        bundle_id=bundle_id,
+        instruction_version=instruction_version,
+        source_dataset="eval/datasets/bundle_seed_demos.json",
+        created_at="2026-12-30T00:00:00Z",
+        demos=demo_objects,
+    )
+    return PromptBundle(
+        schema_version=PROMPT_BUNDLE_SCHEMA_VERSION,
+        bundle_id=bundle_id,
+        instruction_version=instruction_version,
+        source_dataset="eval/datasets/bundle_seed_demos.json",
+        created_at="2026-12-30T00:00:00Z",
+        demos=demo_objects,
+        content_sha256=content_sha256,
+    )
+
+
 def _build_use_case(
     *,
     adapter=None,
@@ -322,6 +387,8 @@ def _build_use_case(
     inference_timeout_seconds=115.0,
     persistence_timeout_seconds=2.0,
     sqlite_enabled=True,
+    prompt_bundle=None,
+    max_bundle_demos=DEFAULT_MAX_BUNDLE_DEMOS,
 ):
     if adapter is None:
         adapter = FakeAdapter()
@@ -353,6 +420,8 @@ def _build_use_case(
         inference_timeout_seconds=inference_timeout_seconds,
         persistence_timeout_seconds=persistence_timeout_seconds,
         sqlite_enabled=sqlite_enabled,
+        prompt_bundle=prompt_bundle,
+        max_bundle_demos=max_bundle_demos,
     )
     return SimpleNamespace(
         use_case=use_case,
@@ -1461,3 +1530,271 @@ async def test_persistence_timeout_cancellation_cleanup_is_bounded_and_degrades(
     assert h.inference_breaker.success_calls == [(PROFILE_ID, 1, False)]
     assert h.inference_breaker.failure_calls == []
     assert h.inference_breaker.release_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Prompt bundle injection
+# ---------------------------------------------------------------------------
+
+
+def test_build_user_prompt_with_injected_demos_matches_exact_bytes():
+    demo_one = PromptDemo.from_dict(
+        _demo_dict("demo-a", "simple", original_idea="idea one")
+    )
+    demo_two = PromptDemo.from_dict(
+        _demo_dict(
+            "demo-b",
+            "moderate",
+            original_idea="idea two",
+            context="  ctx two  ",
+        )
+    )
+    payload_one = json.dumps(
+        demo_one.to_example_payload(),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    payload_two = json.dumps(
+        demo_two.to_example_payload(),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    expected = (
+        "Reference Examples (follow the exact JSON schema and field constraints):\n\n"
+        "Example 1:\n"
+        "Original Idea:\n"
+        "idea one\n\n"
+        "Expected JSON:\n"
+        f"{payload_one}\n\n"
+        "Example 2:\n"
+        "Original Idea:\n"
+        "idea two\n\n"
+        "Additional Context:\n"
+        "ctx two\n\n"
+        "Expected JSON:\n"
+        f"{payload_two}\n\n"
+        "---\n\n"
+        "Original Idea:\n"
+        "current idea\n\n"
+        "Respond with a single JSON object."
+    )
+
+    assert (
+        build_user_prompt("current idea", "", demos=(demo_one, demo_two))
+        == expected
+    )
+
+
+def test_build_user_prompt_demo_with_blank_context_omits_context_section():
+    demo = PromptDemo.from_dict(
+        _demo_dict("demo-a", "simple", original_idea="idea one", context="   ")
+    )
+    rendered = build_user_prompt("current", "", demos=(demo,))
+
+    assert "Additional Context:" not in rendered
+    payload = json.dumps(
+        demo.to_example_payload(),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    assert rendered.startswith(
+        "Reference Examples (follow the exact JSON schema and field constraints):\n\n"
+        "Example 1:\n"
+        "Original Idea:\n"
+        "idea one\n\n"
+        "Expected JSON:\n"
+        f"{payload}\n\n---\n\n"
+    )
+
+
+@pytest.mark.parametrize("context", ["", "context text"])
+@pytest.mark.asyncio
+async def test_use_case_without_bundle_is_byte_identical_and_omits_bundle_id(
+    context,
+):
+    adapter = FakeAdapter()
+    h = _build_use_case(adapter=adapter)
+
+    result = await h.use_case.execute(
+        ImprovePromptCommand(idea="raw idea", context=context)
+    )
+
+    if context:
+        expected_prompt = (
+            "Original Idea:\nraw idea\n\n"
+            "Additional Context:\ncontext text\n\n"
+            "Respond with a single JSON object."
+        )
+    else:
+        expected_prompt = (
+            "Original Idea:\nraw idea\n\n"
+            "Respond with a single JSON object."
+        )
+    assert adapter.calls[0].user_prompt == expected_prompt
+    assert adapter.calls[0].user_prompt == build_user_prompt("raw idea", context)
+    assert "bundle_id" not in result.strategy_meta
+    assert result.strategy_meta == {
+        "complexity": "simple",
+        "mode": "legacy",
+        "strategy": "simple",
+        "engine": "direct",
+        "profile": PROFILE_ID,
+        "instruction_version": INSTRUCTION_VERSION,
+    }
+    assert result.degradation_flags == {
+        "metrics_failed": False,
+        "knn_disabled": True,
+        "complex_strategy_disabled": True,
+        "persistence_failed": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_use_case_with_bundle_injects_deterministic_demos_and_bundle_id():
+    bundle = _make_bundle(bundle_id="bundle.simple")
+    analyzer = StubComplexityAnalyzer(ComplexityLevel.SIMPLE)
+    adapter = FakeAdapter()
+    h = _build_use_case(
+        adapter=adapter,
+        complexity_analyzer=analyzer,
+        prompt_bundle=bundle,
+    )
+
+    first = await h.use_case.execute(
+        ImprovePromptCommand(idea="idea text", context="ctx")
+    )
+    second = await h.use_case.execute(
+        ImprovePromptCommand(idea="idea text", context="ctx")
+    )
+
+    expected_demos = bundle.select_demos(ComplexityLevel.SIMPLE, max_demos=2)
+    assert [demo.demo_id for demo in expected_demos] == ["simple-1", "simple-2"]
+    expected_prompt = build_user_prompt(
+        "idea text", "ctx", demos=expected_demos
+    )
+    assert adapter.calls[0].user_prompt == expected_prompt
+    assert adapter.calls[1].user_prompt == expected_prompt
+    assert adapter.calls[0].user_prompt == adapter.calls[1].user_prompt
+    assert adapter.calls[0].user_prompt.startswith(
+        "Reference Examples (follow the exact JSON schema and field constraints):\n\n"
+    )
+    assert "Improved prompt for simple-1." in adapter.calls[0].user_prompt
+    assert "Improved prompt for simple-2." in adapter.calls[0].user_prompt
+    assert "Improved prompt for moderate-1." not in adapter.calls[0].user_prompt
+    assert first.strategy_meta["bundle_id"] == "bundle.simple"
+    assert second.strategy_meta["bundle_id"] == "bundle.simple"
+    assert first.strategy_meta["complexity"] == "simple"
+    assert first.degradation_flags == {
+        "metrics_failed": False,
+        "knn_disabled": True,
+        "complex_strategy_disabled": True,
+        "persistence_failed": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_use_case_complex_falls_back_to_moderate_demos():
+    bundle = _make_bundle()
+    analyzer = StubComplexityAnalyzer(ComplexityLevel.COMPLEX)
+    adapter = FakeAdapter()
+    h = _build_use_case(
+        adapter=adapter,
+        complexity_analyzer=analyzer,
+        prompt_bundle=bundle,
+    )
+
+    result = await h.use_case.execute(ImprovePromptCommand(idea="complex idea"))
+
+    selected = bundle.select_demos(ComplexityLevel.COMPLEX, max_demos=2)
+    assert [demo.demo_id for demo in selected] == ["moderate-1", "moderate-2"]
+    assert adapter.calls[0].user_prompt == build_user_prompt(
+        "complex idea", "", demos=selected
+    )
+    prompt = adapter.calls[0].user_prompt
+    assert "Improved prompt for moderate-1." in prompt
+    assert "Improved prompt for moderate-2." in prompt
+    assert "Improved prompt for simple-1." not in prompt
+    assert result.strategy == "moderate"
+    assert result.strategy_meta["complexity"] == "complex"
+    assert result.strategy_meta["bundle_id"] == "bundle.v1"
+    assert result.degradation_flags == {
+        "metrics_failed": False,
+        "knn_disabled": True,
+        "complex_strategy_disabled": True,
+        "persistence_failed": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_use_case_max_bundle_demos_zero_uses_base_prompt_with_bundle_id():
+    bundle = _make_bundle()
+    adapter = FakeAdapter()
+    h = _build_use_case(
+        adapter=adapter,
+        prompt_bundle=bundle,
+        max_bundle_demos=0,
+    )
+
+    result = await h.use_case.execute(
+        ImprovePromptCommand(idea="raw idea", context="ctx")
+    )
+
+    assert adapter.calls[0].user_prompt == build_user_prompt("raw idea", "ctx")
+    assert adapter.calls[0].user_prompt == (
+        "Original Idea:\nraw idea\n\n"
+        "Additional Context:\nctx\n\n"
+        "Respond with a single JSON object."
+    )
+    assert result.strategy_meta["bundle_id"] == "bundle.v1"
+    assert result.degradation_flags == {
+        "metrics_failed": False,
+        "knn_disabled": True,
+        "complex_strategy_disabled": True,
+        "persistence_failed": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_use_case_max_bundle_demos_limits_selection():
+    bundle = _make_bundle()
+    adapter = FakeAdapter()
+    h = _build_use_case(
+        adapter=adapter,
+        prompt_bundle=bundle,
+        max_bundle_demos=1,
+    )
+
+    await h.use_case.execute(ImprovePromptCommand(idea="raw idea"))
+
+    prompt = adapter.calls[0].user_prompt
+    assert "Improved prompt for simple-1." in prompt
+    assert "Improved prompt for simple-2." not in prompt
+
+
+def test_use_case_rejects_prompt_bundle_instruction_version_mismatch():
+    bundle = _make_bundle(instruction_version="direct-v0")
+    adapter = FakeAdapter()
+    with pytest.raises(
+        PromptBundleError, match="PromptBundle instruction_version mismatch"
+    ):
+        _build_use_case(adapter=adapter, prompt_bundle=bundle)
+
+
+def test_use_case_rejects_invalid_prompt_bundle_type():
+    with pytest.raises(PromptBundleError, match="prompt_bundle must be a PromptBundle"):
+        _build_use_case(prompt_bundle=object())
+
+
+@pytest.mark.parametrize("max_bundle_demos", [-1, 6, True, "2", 1.5])
+def test_use_case_rejects_invalid_max_bundle_demos(max_bundle_demos):
+    with pytest.raises(
+        PromptBundleError, match="max_bundle_demos must be an integer between 0 and 5"
+    ):
+        _build_use_case(max_bundle_demos=max_bundle_demos)
+
+
+def test_default_max_bundle_demos_constant_is_pinned():
+    assert DEFAULT_MAX_BUNDLE_DEMOS == 2
