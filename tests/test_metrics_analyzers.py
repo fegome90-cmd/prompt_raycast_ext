@@ -4,10 +4,11 @@ Tests for metrics analyzers (analyzers.py).
 Tests trend analysis, comparison, and recommendation generation.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from hemdov.domain.enums import FrameworkType
 from hemdov.domain.metrics.analyzers import (
     ComparisonAnalyzer,
     ComparisonReport,
@@ -18,7 +19,6 @@ from hemdov.domain.metrics.analyzers import (
     TrendMetrics,
     TrendPoint,
 )
-from hemdov.domain.enums import FrameworkType
 from hemdov.domain.metrics.dimensions import (
     ImpactMetrics,
     PerformanceMetrics,
@@ -33,7 +33,7 @@ from hemdov.domain.metrics.dimensions import (
 @pytest.fixture
 def base_time():
     """Base time for creating metrics."""
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 @pytest.fixture
@@ -446,7 +446,7 @@ def test_trend_analyzer_recommendations_strong_improvement():
     # Create metrics with very strong improvement
     # The quality trend itself should be improving significantly
     metrics = []
-    base_time = datetime.now(timezone.utc)
+    base_time = datetime.now(UTC)
     for i in range(10):
         # Extremely strong improvement in quality
         # Starting at 0.2, ending at 0.9 = 0.7 total change

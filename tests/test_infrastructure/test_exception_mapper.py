@@ -1,11 +1,12 @@
 """Test ExceptionMapper for error context preservation."""
 
-import asyncio
 import pytest
-from aiosqlite import Error as AiosqliteError, IntegrityError, OperationalError
-from hemdov.infrastructure.errors.mapper import ExceptionMapper
+from aiosqlite import Error as AiosqliteError
+from aiosqlite import IntegrityError, OperationalError
+
+from hemdov.domain.errors import CacheError, ErrorCategory, LLMProviderError, PersistenceError
 from hemdov.infrastructure.errors.ids import ErrorIds
-from hemdov.domain.errors import ErrorCategory, LLMProviderError, PersistenceError, CacheError
+from hemdov.infrastructure.errors.mapper import ExceptionMapper
 
 
 class TestExceptionMapperLLM:
@@ -32,7 +33,7 @@ class TestExceptionMapperLLM:
 
     def test_map_asyncio_timeout_error_maps_correctly(self):
         """asyncio.TimeoutError maps to LLM_TIMEOUT (CLAUDE.md compliance for 504)."""
-        error = asyncio.TimeoutError("Async operation timed out")
+        error = TimeoutError("Async operation timed out")
         result = ExceptionMapper.map_llm_error(
             error,
             provider="openai",
