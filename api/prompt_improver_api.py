@@ -19,8 +19,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from api.circuit_breaker import CircuitBreaker
-from api.rate_limiter import limiter
 from api.quality_gates import GateReport, evaluate_output, get_template_summary
+from api.rate_limiter import limiter
 from eval.src.dspy_prompt_improver import PromptImprover
 from eval.src.strategy_selector import StrategySelector
 from hemdov.application import ImprovePromptCommand
@@ -469,7 +469,7 @@ async def improve_prompt(req: ImprovePromptRequest, request: Request):
                 status_code=e.http_status,
                 content={"detail": e.public_detail, "error_code": e.error_code},
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return JSONResponse(
                 status_code=504,
                 content={
@@ -707,7 +707,7 @@ async def improve_prompt(req: ImprovePromptRequest, request: Request):
 
         return response
 
-    except asyncio.TimeoutError:
+    except TimeoutError:
         logger.critical(
             f"Strategy {strategy.name} timed out after {STRATEGY_TIMEOUT_SECONDS}s | "
             f"idea_length: {len(req.idea)}"

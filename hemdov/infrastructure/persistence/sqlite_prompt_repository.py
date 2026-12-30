@@ -81,12 +81,7 @@ class SQLitePromptRepository(PromptRepository):
                     await asyncio.wait_for(
                         conn.close(), timeout=self._close_timeout_seconds
                     )
-                except (
-                    asyncio.TimeoutError,
-                    aiosqlite.Error,
-                    OSError,
-                    RuntimeError,
-                ) as close_error:
+                except (TimeoutError, aiosqlite.Error, OSError, RuntimeError) as close_error:
                     logger.warning(
                         "Failed to close SQLite connection during setup "
                         "cleanup: %s",

@@ -7,7 +7,6 @@ Tests cover:
 - Degradation flags in response
 """
 
-import asyncio
 import json
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -145,7 +144,7 @@ class TestTimeoutHandling:
         with patch('api.prompt_improver_api.asyncio.wait_for') as mock_wait:
             def _raise_timeout(coro, *args, **kwargs):
                 coro.close()
-                raise asyncio.TimeoutError()
+                raise TimeoutError()
 
             mock_wait.side_effect = _raise_timeout
 

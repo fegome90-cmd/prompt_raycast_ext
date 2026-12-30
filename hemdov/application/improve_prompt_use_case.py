@@ -176,7 +176,7 @@ class ImprovePromptUseCase:
                     PERSISTENCE_BREAKER_KEY,
                     generation=results[0].generation,
                 )
-            raise asyncio.TimeoutError from None
+            raise TimeoutError from None
 
         return task.result()
 
@@ -264,7 +264,7 @@ class ImprovePromptUseCase:
                     ),
                     timeout=inference_timeout,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 if admission is not None and admission.allowed:
                     await self._inference_breaker.record_failure(
                         resolved_profile_id,
@@ -514,7 +514,7 @@ class ImprovePromptUseCase:
                                             is_probe=p_admission.is_probe,
                                         )
                                         p_probe_resolved = True
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     if p_admission is None:
                         persistence_failed = True
                         logger.warning(
